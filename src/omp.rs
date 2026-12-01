@@ -2034,7 +2034,7 @@ async fn service_ui_request(frame: &Value, ui: &dyn OmpUi) -> Value {
             };
             json!({"type": "extension_ui_response", "id": id, "value": value})
         }
-        Some("select" | "input" | "editor" | "ask") => ui.prompt(frame.clone()).await,
+        Some("select" | "input" | "editor" | "ask" | "form") => ui.prompt(frame.clone()).await,
         Some("notify") => {
             if let Some(message) = frame.get("message").and_then(Value::as_str) {
                 ui.notify(message).await;

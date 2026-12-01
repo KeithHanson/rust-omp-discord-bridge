@@ -52,6 +52,9 @@ use crate::{
     titles::{ReviewedTitle, TitleReviewer},
 };
 
+#[path = "../form_prompt.rs"]
+mod form_prompt;
+
 #[path = "../discord_prompts.rs"]
 mod discord_prompts;
 use discord_prompts::PromptBroker;

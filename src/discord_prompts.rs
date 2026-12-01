@@ -1,3 +1,4 @@
+use super::form_prompt::{DONE_LABEL, OTHER_ROW_LABEL};
 use super::*;
 use serde_json::{Value, json};
 use serenity::all::{
@@ -12,12 +13,26 @@ const PAGE_SIZE: usize = 25;
 const EXPIRED: &str =
     "This OMP question expired, changed, or was already answered. Use the latest question.";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelectMode {
+    /// Plain one-pick; the terminal value is the picked option's text.
+    Plain,
+    /// Single-pick from a form's single-choice field; the terminal value is
+    /// `{ checked: [row], other: text|null }`.
+    Radio,
+    /// Toggle-until-Done checkbox group; the terminal value is `{ checked: [row], other: text|null }`.
+    Checkbox,
+}
+
 enum PromptKind {
     Select {
         options: Vec<String>,
         descriptions: Vec<String>,
         checked: Vec<usize>,
         markable: usize,
+        mode: SelectMode,
+        required: bool,
+        other_index: Option<usize>,
     },
     Text {
         draft: String,
@@ -82,6 +97,9 @@ impl PromptSpec {
                     descriptions,
                     checked,
                     markable,
+                    mode: SelectMode::Plain,
+                    required: false,
+                    other_index: None,
                 }
             }
             Some("input" | "editor") => PromptKind::Text {
@@ -105,6 +123,48 @@ impl PromptSpec {
         })
     }
 
+    /// Build a select spec for the HTML form driver. `checked` carries the
+    /// row indices marked initially (preselected options); the `Other` row,
+    /// when present, is appended at render time rather than stored in options.
+    pub(super) fn form_select(
+        title: String,
+        options: Vec<String>,
+        checked: Vec<usize>,
+        mode: SelectMode,
+        required: bool,
+        other_index: Option<usize>,
+        timeout: Duration,
+    ) -> Self {
+        let markable = options.len();
+        Self {
+            title,
+            kind: PromptKind::Select {
+                options,
+                descriptions: Vec::new(),
+                checked,
+                markable,
+                mode,
+                required,
+                other_index,
+            },
+            timeout,
+        }
+    }
+
+    /// Build a text spec.
+    pub(super) fn form_text(
+        title: String,
+        draft: String,
+        placeholder: String,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            title,
+            kind: PromptKind::Text { draft, placeholder },
+            timeout,
+        }
+    }
+
     fn context(&self) -> String {
         let mut text = self.title.clone();
         match &self.kind {
@@ -113,6 +173,7 @@ impl PromptSpec {
                 descriptions,
                 checked,
                 markable,
+                ..
             } => {
                 for (index, option) in options.iter().enumerate() {
                     let marker = if checked.contains(&index) && index < *markable {
@@ -121,9 +182,11 @@ impl PromptSpec {
                         ""
                     };
                     text.push_str(&format!("\n\n{}. {marker}{option}", index + 1));
-                    if !descriptions[index].is_empty() {
+                    if let Some(description) = descriptions.get(index)
+                        && !description.is_empty()
+                    {
                         text.push('\n');
-                        text.push_str(&descriptions[index]);
+                        text.push_str(description);
                     }
                 }
             }
@@ -153,6 +216,8 @@ struct PendingPrompt {
     page: usize,
     revision: u64,
     modal: Option<(u64, u64, bool)>, // interaction nonce, user, append
+    // The free-text "Other" answer of a checkbox group, when one is set.
+    other_text: Option<String>,
     sender: oneshot::Sender<Option<Value>>,
 }
 
@@ -226,32 +291,78 @@ impl PendingPrompt {
         format!("{PREFIX}{id}:{}:{action}", self.revision)
     }
 
+    /// The rows of the checkbox card: real option rows, then the Other row
+    /// (when present), then the Done row (when the group is finishable).
+    fn select_rows(&self) -> Vec<(usize, String, bool)> {
+        let PromptKind::Select {
+            options,
+            checked,
+            markable,
+            mode,
+            required,
+            other_index,
+            ..
+        } = &self.spec.kind
+        else {
+            return Vec::new();
+        };
+        let real = options.len();
+        let mut rows: Vec<(usize, String, bool)> = Vec::with_capacity(real + 2);
+        for (index, option) in options.iter().enumerate() {
+            // Plain one-pick selects and form radios mark only preselected
+            // rows; checkboxes mark whatever is checked.
+            let marked = match mode {
+                SelectMode::Checkbox => checked.contains(&index),
+                _ => checked.contains(&index) && index < *markable,
+            };
+            rows.push((index, option.clone(), marked));
+        }
+        if let Some(other) = other_index {
+            rows.push((
+                *other,
+                OTHER_ROW_LABEL.to_string(),
+                self.other_text.is_some(),
+            ));
+        }
+        if matches!(mode, SelectMode::Checkbox) {
+            let answered = checked.len() + self.other_text.is_some() as usize;
+            if !*required || answered > 0 {
+                let done = rows.len();
+                rows.push((done, DONE_LABEL.to_string(), false));
+            }
+        }
+        rows
+    }
+
     fn card(&self, id: &str) -> (String, Vec<CreateActionRow>) {
         let button = |action, label| CreateButton::new(self.custom_id(id, action)).label(label);
         let mut rows = Vec::new();
         let detail = match &self.spec.kind {
             PromptKind::Select {
-                options,
                 descriptions,
-                checked,
-                markable,
+                mode,
+                ..
             } => {
+                let menu_rows = self.select_rows();
                 let start = self.page * PAGE_SIZE;
-                let menu_options = options
+                let menu_options = menu_rows
                     .iter()
-                    .enumerate()
                     .skip(start)
                     .take(PAGE_SIZE)
-                    .map(|(index, option)| {
-                        let marker = if checked.contains(&index) && index < *markable {
-                            "[x] "
-                        } else {
-                            ""
-                        };
-                        let label = short(&format!("{}. {marker}{option}", index + 1), 100);
+                    .map(|(index, option, marker)| {
+                        let label = short(
+                            &format!(
+                                "{}. {marker_}{option}",
+                                index + 1,
+                                marker_ = if *marker { "[x] " } else { "" }
+                            ),
+                            100,
+                        );
                         let mut item = CreateSelectMenuOption::new(label, index.to_string());
-                        if !descriptions[index].is_empty() {
-                            item = item.description(short(&descriptions[index], 100));
+                        if let Some(description) = descriptions.get(*index)
+                            && !description.is_empty()
+                        {
+                            item = item.description(short(description, 100));
                         }
                         item
                     })
@@ -267,16 +378,26 @@ impl PendingPrompt {
                     .max_values(1)
                     .placeholder("Choose one option / toggle one checkbox"),
                 ));
-                let pages = options.len().div_ceil(PAGE_SIZE);
+                let pages = menu_rows.len().div_ceil(PAGE_SIZE);
                 rows.push(CreateActionRow::Buttons(vec![
                     button("previous", "Previous page").disabled(self.page == 0),
                     button("next", "Next page").disabled(self.page + 1 == pages),
                     button("cancel", "Cancel").style(ButtonStyle::Danger),
                 ]));
-                format!(
-                    "Page {} of {pages}. Pick one option. Checked items show [x]; checkbox forms return with updated choices until you choose their Done option.",
-                    self.page + 1
-                )
+                match mode {
+                    SelectMode::Plain => format!(
+                        "Page {} of {pages}. Pick one option. Checked items show [x]; checkbox forms return with updated choices until you choose their Done option.",
+                        self.page + 1
+                    ),
+                    SelectMode::Radio => format!(
+                        "Page {} of {pages}. Pick one option; the Other answer asks for free text.",
+                        self.page + 1
+                    ),
+                    SelectMode::Checkbox => format!(
+                        "Page {} of {pages}. Toggle an option to check or uncheck it; choose Done selecting to submit.",
+                        self.page + 1
+                    ),
+                }
             }
             PromptKind::Text { draft, .. } => {
                 rows.push(CreateActionRow::Buttons(vec![
@@ -329,6 +450,7 @@ impl PromptBroker {
                 page: 0,
                 revision: 0,
                 modal: None,
+                other_text: None,
                 sender,
             },
         );
@@ -391,13 +513,57 @@ impl PromptBroker {
             if text.chars().count() > 4000 {
                 return Err("Each text part must be at most 4,000 characters.");
             }
-            let PromptKind::Text { draft, .. } = &mut request.spec.kind else {
-                return Err(EXPIRED);
-            };
-            if append {
-                draft.push_str(text);
-            } else {
-                *draft = text.to_owned();
+            match &mut request.spec.kind {
+                PromptKind::Text { draft, .. } => {
+                    if append {
+                        draft.push_str(text);
+                    } else {
+                        *draft = text.to_owned();
+                    }
+                }
+                PromptKind::Select {
+                    mode: SelectMode::Radio,
+                    ..
+                } => {
+                    let trimmed = text.trim();
+                    request.modal = None;
+                    if trimmed.is_empty() {
+                        // A blank Other answer is dropped; the card stays open.
+                        request.revision += 1;
+                        let (content, components) = request.card(id);
+                        return Ok(CreateInteractionResponse::UpdateMessage(
+                            CreateInteractionResponseMessage::new()
+                                .content(content)
+                                .components(components)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        ));
+                    }
+                    terminal = Some(Some(json!({"checked": [], "other": trimmed})));
+                }
+                PromptKind::Select {
+                    mode: SelectMode::Checkbox,
+                    ..
+                } => {
+                    let trimmed = text.trim();
+                    request.modal = None;
+                    if trimmed.is_empty() {
+                        request.other_text = None;
+                    } else {
+                        request.other_text = Some(trimmed.to_string());
+                    }
+                    request.revision += 1;
+                    let (content, components) = request.card(id);
+                    return Ok(CreateInteractionResponse::UpdateMessage(
+                        CreateInteractionResponseMessage::new()
+                            .content(content)
+                            .components(components)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ));
+                }
+                PromptKind::Select {
+                    mode: SelectMode::Plain,
+                    ..
+                } => return Err(EXPIRED),
             }
             request.modal = None;
         } else {
@@ -407,9 +573,6 @@ impl PromptBroker {
             match action {
                 "cancel" => terminal = Some(None),
                 "select" => {
-                    let PromptKind::Select { options, .. } = &request.spec.kind else {
-                        return Err(EXPIRED);
-                    };
                     if values.len() != 1 {
                         return Err("Choose exactly one option.");
                     }
@@ -417,21 +580,118 @@ impl PromptBroker {
                     if index / PAGE_SIZE != request.page {
                         return Err(EXPIRED);
                     }
-                    terminal = Some(Some(Value::String(
-                        options.get(index).ok_or("Invalid choice.")?.clone(),
-                    )));
+                    match &mut request.spec.kind {
+                        PromptKind::Select {
+                            options,
+                            mode,
+                            checked,
+                            other_index,
+                            required,
+                            ..
+                        } => match *mode {
+                            SelectMode::Plain => {
+                                terminal = Some(Some(Value::String(
+                                    options.get(index).ok_or("Invalid choice.")?.clone(),
+                                )));
+                            }
+                            SelectMode::Radio => {
+                                if index >= options.len() && Some(index) != *other_index {
+                                    return Err("Invalid choice.");
+                                }
+                                if Some(index) == *other_index {
+                                    // Open the "Other" modal; terminal comes from the modal.
+                                    request.modal = Some((nonce, user, false));
+                                    return Ok(CreateInteractionResponse::Modal(
+                                        CreateModal::new(
+                                            format!("{PREFIX}{id}:{nonce}:modal"),
+                                            "Other answer (not secret)",
+                                        )
+                                        .components(vec![
+                                            CreateActionRow::InputText(
+                                                CreateInputText::new(
+                                                    InputTextStyle::Paragraph,
+                                                    "Type your own answer",
+                                                    "answer",
+                                                )
+                                                .required(false)
+                                                .max_length(4000),
+                                            ),
+                                        ]),
+                                    ));
+                                }
+                                terminal = Some(Some(json!({
+                                    "checked": [index],
+                                    "other": Value::Null,
+                                })));
+                            }
+                            SelectMode::Checkbox => {
+                                if Some(index) == *other_index {
+                                    if request.other_text.is_some() {
+                                        // Toggle off the Other answer.
+                                        request.other_text = None;
+                                    } else {
+                                        request.modal = Some((nonce, user, false));
+                                        return Ok(CreateInteractionResponse::Modal(
+                                            CreateModal::new(
+                                                format!("{PREFIX}{id}:{nonce}:modal"),
+                                                "Other answer (not secret)",
+                                            )
+                                            .components(vec![CreateActionRow::InputText(
+                                                CreateInputText::new(
+                                                    InputTextStyle::Paragraph,
+                                                    "Type your own answer",
+                                                    "answer",
+                                                )
+                                                .required(false)
+                                                .max_length(4000),
+                                            )]),
+                                        ));
+                                    }
+                                } else {
+                                    let answered =
+                                        checked.len() + request.other_text.is_some() as usize;
+                                    let done_index = if !*required || answered > 0 {
+                                        Some(options.len() + other_index.is_some() as usize)
+                                    } else {
+                                        None
+                                    };
+                                    if Some(index) == done_index {
+                                        // The Done row submits the group.
+                                        let done = json!({
+                                            "checked": checked.clone(),
+                                            "other": request.other_text.clone(),
+                                        });
+                                        terminal = Some(Some(done));
+                                    } else {
+                                        if index >= options.len() {
+                                            return Err("Invalid choice.");
+                                        }
+                                        if let Some(pos) = checked.iter().position(|&i| i == index)
+                                        {
+                                            checked.remove(pos);
+                                        } else {
+                                            checked.push(index);
+                                            checked.sort_unstable();
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        PromptKind::Text { .. } => return Err(EXPIRED),
+                    }
                 }
                 "previous" | "next" => {
-                    let PromptKind::Select { options, .. } = &request.spec.kind else {
+                    let PromptKind::Select { .. } = &request.spec.kind else {
                         return Err(EXPIRED);
                     };
+                    let total = request.select_rows().len();
                     let page = if action == "previous" {
                         request.page.checked_sub(1)
                     } else {
                         request.page.checked_add(1)
                     }
                     .ok_or(EXPIRED)?;
-                    if page >= options.len().div_ceil(PAGE_SIZE) {
+                    if page >= total.div_ceil(PAGE_SIZE) {
                         return Err(EXPIRED);
                     }
                     request.page = page;
@@ -525,64 +785,343 @@ async fn close_card(http: &Http, thread: ThreadId, message: MessageId, status: &
     }
 }
 
+struct PresentOutcome {
+    answer: Option<Value>,
+    timed_out: bool,
+}
+
+/// The outcome of presenting one form field.
+enum AskOutcome {
+    /// The user cancelled (or the host deadline fired); the whole form is
+    /// cancelled. `timed_out` marks the host-deadline case.
+    Cancelled { timed_out: bool },
+    /// The field was answered; `value` may be `None` when the user left an
+    /// optional field empty.
+    Answered(String, Option<Value>),
+}
+
 impl DiscordMessenger {
+    /// Present one spec until the user answers, cancels, or the deadline
+    /// expires. Returns the terminal value, or `None` when the user cancelled
+    /// (or the host timed out); the caller decides how to surface that.
+    async fn present_spec(
+        &self,
+        thread_id: ThreadId,
+        spec: PromptSpec,
+    ) -> Result<PresentOutcome, anyhow::Error> {
+        let access = thread_access(&self.store, thread_id).await?;
+        let timeout = spec.timeout;
+        let context = spec.context();
+        let mut registration = self.prompts.register(thread_id, spec);
+        registration.http = Some(Arc::clone(&self.http));
+        registration.store = Some(self.store.clone());
+        // A file preserves every byte when Discord's message or menu labels would
+        // truncate the title, descriptions, choices, or editor prefill.
+        let mut context_message =
+            CreateMessage::new().allowed_mentions(CreateAllowedMentions::new());
+        if context.chars().count() <= 1700 {
+            context_message = context_message.content(format!(
+                "{CARD} context:\n{}",
+                operational_content(&context)
+            ));
+        } else {
+            context_message = context_message
+                .content(format!(
+                    "{CARD} context: full text attached (including every option and description)."
+                ))
+                .add_file(CreateAttachment::bytes(
+                    context.into_bytes(),
+                    "omp-question.txt",
+                ));
+        }
+        let channel = SerenityChannelId::new(thread_id.get());
+        channel.send_message(&self.http, context_message).await?;
+        let (content, components) = self
+            .prompts
+            .pending
+            .lock()
+            .expect("prompt broker poisoned")
+            .get(&registration.id)
+            .context("Question registration disappeared")?
+            .card(&registration.id);
+        let message = channel
+            .send_message(
+                &self.http,
+                CreateMessage::new()
+                    .content(content)
+                    .components(components)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        registration.bind(MessageId::new(message.id.get()));
+        drop(access);
+        let (answer, status, timed_out) =
+            match tokio::time::timeout(timeout, &mut registration.receiver).await {
+                Ok(Ok(Some(answer))) => (Some(answer), "Answered; sent to OMP.", false),
+                Ok(_) => (None, "Cancelled; no answer sent.", false),
+                Err(_) => (None, "Timed out; no answer sent.", true),
+            };
+        // Remove authorization before awaiting Discord cleanup.
+        self.prompts
+            .pending
+            .lock()
+            .expect("prompt broker poisoned")
+            .remove(&registration.id);
+        if let Ok(_access) = thread_access(&self.store, thread_id).await {
+            close_card(
+                &self.http,
+                thread_id,
+                MessageId::new(message.id.get()),
+                status,
+            )
+            .await;
+        }
+        registration.finished = true;
+        Ok(PresentOutcome { answer, timed_out })
+    }
+
     pub(super) async fn prompt_inner(&self, thread_id: ThreadId, request: Value) -> Value {
         let mut response =
             json!({"type":"extension_ui_response", "id":request["id"], "cancelled":true});
-        let result: Result<Option<Value>> = async {
-            let access = thread_access(&self.store, thread_id).await?;
-            let spec = PromptSpec::parse(&request)?;
-            let timeout = spec.timeout;
-            let context = spec.context();
-            let mut registration = self.prompts.register(thread_id, spec);
-            registration.http = Some(Arc::clone(&self.http));
-            registration.store = Some(self.store.clone());
-            // A file preserves every byte when Discord's message or menu labels would
-            // truncate the title, descriptions, choices, or editor prefill.
-            let mut context_message = CreateMessage::new().allowed_mentions(CreateAllowedMentions::new());
-            if context.chars().count() <= 1700 {
-                context_message = context_message.content(format!("{CARD} context:\n{}", operational_content(&context)));
-            } else {
-                context_message = context_message.content(format!("{CARD} context: full text attached (including every option and description)."))
-                    .add_file(CreateAttachment::bytes(context.into_bytes(), "omp-question.txt"));
+        if request["method"].as_str() == Some("form") {
+            return self.form_inner(thread_id, request, response).await;
+        }
+        let result = match PromptSpec::parse(&request) {
+            Ok(spec) => self.present_spec(thread_id, spec).await,
+            Err(error) => {
+                tracing::warn!(%thread_id, %error, "failed to present OMP question");
+                let _ = self
+                    .send(thread_id, &format!("OMP question cancelled: {error}"))
+                    .await;
+                return response;
             }
-            let channel = SerenityChannelId::new(thread_id.get());
-            channel.send_message(&self.http, context_message).await?;
-            let (content, components) = self.prompts.pending.lock().expect("prompt broker poisoned")
-                .get(&registration.id).context("Question registration disappeared")?.card(&registration.id);
-            let message = channel.send_message(&self.http, CreateMessage::new()
-                .content(content).components(components).allowed_mentions(CreateAllowedMentions::new())).await?;
-            registration.bind(MessageId::new(message.id.get()));
-            drop(access);
-            let (answer, status) = match tokio::time::timeout(timeout, &mut registration.receiver).await {
-                Ok(Ok(Some(answer))) => (Some(answer), "Answered; sent to OMP."),
-                Ok(_) => (None, "Cancelled; no answer sent."),
-                Err(_) => {
-                    response["timedOut"] = Value::Bool(true);
-                    (None, "Timed out; no answer sent.")
-                }
-            };
-            // Remove authorization before awaiting Discord cleanup.
-            self.prompts.pending.lock().expect("prompt broker poisoned").remove(&registration.id);
-            if let Ok(_access) = thread_access(&self.store, thread_id).await {
-                close_card(&self.http, thread_id, MessageId::new(message.id.get()), status).await;
-            }
-            registration.finished = true;
-            Ok(answer)
-        }.await;
+        };
         match result {
-            Ok(Some(value)) => {
+            Ok(PresentOutcome {
+                answer: Some(value),
+                ..
+            }) => {
                 response
                     .as_object_mut()
                     .expect("response object")
                     .remove("cancelled");
                 response["value"] = value;
             }
-            Ok(None) => {}
+            Ok(PresentOutcome {
+                timed_out: true, ..
+            }) => {
+                response["timedOut"] = Value::Bool(true);
+            }
+            Ok(PresentOutcome { .. }) => {}
             Err(error) => {
                 tracing::warn!(%thread_id, %error, "failed to present OMP question");
                 let _ = self
                     .send(thread_id, &format!("OMP question cancelled: {error}"))
+                    .await;
+            }
+        }
+        response
+    }
+
+    /// How a discarded choice/text answer is reported to the user.
+    async fn report_validation(&self, thread_id: ThreadId, message: &str) {
+        let _ = self.send(thread_id, message).await;
+    }
+
+    /// Present one form field and build its data value. Returns the name on a
+    /// (possibly empty-optional-field) answer, or `None` when the user
+    /// cancelled the whole form. Validation errors re-ask the field.
+    async fn ask_field(
+        &self,
+        thread_id: ThreadId,
+        field: &super::form_prompt::FormField,
+        started: std::time::Instant,
+        timeout: Duration,
+    ) -> Result<AskOutcome, anyhow::Error> {
+        let name = field.name().to_owned();
+        let mut text_draft: Option<String> = None;
+        loop {
+            // Re-compute the remaining budget every iteration so validation
+            // re-asks are bounded by the total form deadline.
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(AskOutcome::Cancelled { timed_out: true });
+            }
+            let spec = match field {
+                super::form_prompt::FormField::Choice(choice) => {
+                    let checked = choice
+                        .options
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, option)| option.checked)
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    PromptSpec::form_select(
+                        choice.label.clone(),
+                        choice.options.iter().map(|o| o.label.clone()).collect(),
+                        checked,
+                        if choice.multi {
+                            SelectMode::Checkbox
+                        } else {
+                            SelectMode::Radio
+                        },
+                        choice.required,
+                        if choice.other {
+                            Some(choice.options.len())
+                        } else {
+                            None
+                        },
+                        remaining,
+                    )
+                }
+                super::form_prompt::FormField::Text(text) => {
+                    let draft = text_draft.clone().unwrap_or_else(|| text.value.clone());
+                    PromptSpec::form_text(
+                        text.label.clone(),
+                        draft,
+                        text.placeholder.clone(),
+                        remaining,
+                    )
+                }
+            };
+            let outcome = self.present_spec(thread_id, spec).await?;
+            let Some(answer) = outcome.answer else {
+                // The user cancelled the field, or the host deadline fired.
+                return Ok(AskOutcome::Cancelled {
+                    timed_out: outcome.timed_out,
+                });
+            };
+            match field {
+                super::form_prompt::FormField::Choice(choice) => {
+                    let checked = answer["checked"]
+                        .as_array()
+                        .map(|indices| {
+                            indices
+                                .iter()
+                                .filter_map(Value::as_u64)
+                                .filter_map(|i| usize::try_from(i).ok())
+                                .filter(|i| *i < choice.options.len())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let other = answer["other"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let value =
+                        super::form_prompt::choice_value(choice, &checked, other.as_deref());
+                    if let Some(error) = super::form_prompt::choice_error(choice, value.as_ref()) {
+                        self.report_validation(thread_id, &format!("{name}: {error}. Try again."))
+                            .await;
+                        continue;
+                    }
+                    return Ok(AskOutcome::Answered(name, value));
+                }
+                super::form_prompt::FormField::Text(text) => {
+                    let text_value = answer.as_str().unwrap_or_default().to_owned();
+                    if let Some(error) = super::form_prompt::text_error(text, &text_value) {
+                        text_draft = Some(text_value.clone());
+                        self.report_validation(thread_id, &format!("{name}: {error}. Try again."))
+                            .await;
+                        continue;
+                    }
+                    let value = match text.input_type.as_str() {
+                        "number" | "range" => text_value
+                            .trim()
+                            .parse::<f64>()
+                            .map(|number| serde_json::json!(number))
+                            .unwrap_or(Value::String(text_value.clone())),
+                        _ => Value::String(text_value),
+                    };
+                    return Ok(AskOutcome::Answered(name, Some(value)));
+                }
+            }
+        }
+    }
+
+    /// Drive an OMP HTML `form` request field by field, building the
+    /// submitted-data map for the DataUiResponse. Hidden inputs are left to
+    /// OMP, which merges them into the submitted data itself.
+    pub(super) async fn form_inner(
+        &self,
+        thread_id: ThreadId,
+        request: Value,
+        mut response: Value,
+    ) -> Value {
+        let result: Result<Option<Value>, anyhow::Error> = async {
+            let html = request["html"]
+                .as_str()
+                .context("form request is missing html")?;
+            let timeout = request["timeout"]
+                .as_u64()
+                .map(Duration::from_millis)
+                .unwrap_or(APPROVAL_TIMEOUT);
+            if html.contains("<booldeck") {
+                // Discord cannot present the swipeable deck; cancel cleanly.
+                tracing::warn!(%thread_id, "booldeck forms are not supported");
+                let _ = self
+                    .send(
+                        thread_id,
+                        "OMP asked for a booldeck form, which the Discord bridge cannot present; cancelling instead.",
+                    )
+                    .await;
+                return Ok(None);
+            }
+            let form = super::form_prompt::parse_form(html);
+            if form.fields.is_empty() {
+                let _ = self
+                    .send(thread_id, "OMP asked for a form with no interactive fields; cancelling.")
+                    .await;
+                return Ok(None);
+            }
+            let started = std::time::Instant::now();
+            // Hidden inputs pass through to the submitted data.
+            let mut data: serde_json::Map<String, Value> = form
+                .hidden
+                .iter()
+                .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+                .collect();
+            for field in &form.fields {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    // The host deadline has passed; cancel the form.
+                    response["timedOut"] = Value::Bool(true);
+                    return Ok(None);
+                }
+                let outcome = self
+                    .ask_field(thread_id, field, started, timeout)
+                    .await?;
+                match outcome {
+                    AskOutcome::Cancelled { timed_out } => {
+                        if timed_out {
+                            response["timedOut"] = Value::Bool(true);
+                        }
+                        return Ok(None);
+                    }
+                    AskOutcome::Answered(name, value) => {
+                        if let Some(value) = value {
+                            data.insert(name, value);
+                        }
+                    }
+                }
+            }
+            Ok(Some(Value::Object(data)))
+        }
+        .await;
+        match result {
+            Ok(Some(value)) => {
+                response
+                    .as_object_mut()
+                    .expect("response object")
+                    .remove("cancelled");
+                response["data"] = value;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%thread_id, %error, "failed to present OMP form");
+                let _ = self
+                    .send(thread_id, &format!("OMP form cancelled: {error}"))
                     .await;
             }
         }
@@ -836,6 +1375,91 @@ mod tests {
             (&mut registration.receiver).await.unwrap(),
             Some(json!(format!("{initial}\nlast")))
         );
+    }
+
+    fn choice_spec(multi: bool, other: bool, required: bool, options: usize) -> PromptSpec {
+        PromptSpec::form_select(
+            "Choose".to_string(),
+            (0..options).map(|i| format!("Option {i}")).collect(),
+            Vec::new(),
+            if multi {
+                SelectMode::Checkbox
+            } else {
+                SelectMode::Radio
+            },
+            required,
+            if other { Some(options) } else { None },
+            Duration::from_secs(300),
+        )
+    }
+
+    fn interact_select(
+        broker: &PromptBroker,
+        id: &str,
+        revision: u64,
+        index: usize,
+    ) -> std::result::Result<CreateInteractionResponse, &'static str> {
+        broker.interact(
+            &format!("{PREFIX}{id}:{revision}:select"),
+            actor(1, 2, 3, true),
+            4,
+            &[index.to_string()],
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn checkbox_form_select_toggles_renders_done_and_other_modal() {
+        let broker = PromptBroker::default();
+        let mut registration = broker.register(ThreadId::new(1), choice_spec(true, true, true, 3));
+        registration.bind(MessageId::new(2));
+        // Required group: no Done row while nothing is answered.
+        assert!(
+            broker
+                .interact(
+                    &format!("{PREFIX}{}:0:select", registration.id),
+                    actor(1, 2, 3, true),
+                    4,
+                    &["4".to_string()],
+                    None
+                )
+                .is_err()
+        );
+        // Toggle the first two real rows.
+        assert!(interact_select(&broker, &registration.id, 0, 0).is_ok());
+        assert!(interact_select(&broker, &registration.id, 1, 1).is_ok());
+        // Now the Done row submits the group.
+        assert!(interact_select(&broker, &registration.id, 2, 4).is_ok());
+        let value = (&mut registration.receiver).await.unwrap().unwrap();
+        assert_eq!(value["checked"], json!([0, 1]));
+        assert_eq!(value["other"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn radio_form_select_picks_real_row_or_other_modal() {
+        let broker = PromptBroker::default();
+        let mut registration =
+            broker.register(ThreadId::new(1), choice_spec(false, false, false, 3));
+        registration.bind(MessageId::new(2));
+        assert!(interact_select(&broker, &registration.id, 0, 1).is_ok());
+        let value = (&mut registration.receiver).await.unwrap().unwrap();
+        assert_eq!(value["checked"], json!([1]));
+        assert_eq!(value["other"], Value::Null);
+        // A radio with an Other row opens the modal; the modal submits the answer.
+        let broker = PromptBroker::default();
+        let mut registration =
+            broker.register(ThreadId::new(1), choice_spec(false, true, false, 3));
+        registration.bind(MessageId::new(2));
+        assert!(interact_select(&broker, &registration.id, 0, 3).is_ok());
+        let modal = format!("{PREFIX}{}:4:modal", registration.id);
+        assert!(
+            broker
+                .interact(&modal, actor(1, 2, 3, true), 4, &[], Some("custom answer"))
+                .is_ok()
+        );
+        let value = (&mut registration.receiver).await.unwrap().unwrap();
+        assert_eq!(value["checked"], json!([]));
+        assert_eq!(value["other"], json!("custom answer"));
     }
 
     #[test]
