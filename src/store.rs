@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS excluded_threads (
     excluded_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pause_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    paused INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     thread_id TEXT PRIMARY KEY NOT NULL,
     conversation_id INTEGER REFERENCES client_conversations(id),
@@ -314,6 +320,29 @@ impl Store {
         )
     }
 
+    /// Whether the bot is paused: every inbound message is discarded until an
+    /// authorized operator sends `unpause`. Bot-wide, persisted across restarts.
+    pub async fn is_paused(&self) -> Result<bool> {
+        let row: Option<i64> = sqlx::query_scalar(
+            "SELECT paused FROM pause_state WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or(0) != 0)
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> Result<()> {
+        let now = now_ms()?;
+        sqlx::query(
+            "INSERT INTO pause_state (id, paused, updated_at_ms) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET paused = excluded.paused, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(i64::from(paused))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn ensure_event(&self, key: &EventId) -> Result<MessageId> {
         sqlx::query(
             "INSERT INTO client_events (client_kind, native_id) VALUES (?, ?)
@@ -387,6 +416,29 @@ impl Store {
         .await?;
         sqlx::query(
             "UPDATE turns SET status = 'aborted', error = 'bot was kicked from this thread', finished_at_ms = ? WHERE thread_id = ? AND status = 'queued'",
+        )
+        .bind(now)
+        .bind(thread_id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Reverse a kick: re-admit the thread and bring its session back to life.
+    /// The kicked turns stay aborted and the OMP conversation is preserved, so
+    /// the restored session resumes where it was left.
+    pub async fn unexclude_thread(&self, thread_id: ThreadId) -> Result<()> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = now_ms()?;
+        sqlx::query(
+            "DELETE FROM excluded_threads WHERE thread_id = ?",
+        )
+        .bind(thread_id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE sessions SET status = 'active', updated_at_ms = ? WHERE thread_id = ? AND status = 'stopped'",
         )
         .bind(now)
         .bind(thread_id.to_string())
@@ -1171,6 +1223,91 @@ mod tests {
                 .unwrap()
         );
         reopened.create_session(&new_session(11, 21)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unexclude_thread_restores_exclusion_and_session() {
+        let (directory, store) = test_store().await;
+        let thread = ThreadId::new(10);
+        let other = ThreadId::new(11);
+        store.create_session(&new_session(10, 20)).await.unwrap();
+        store.create_session(&new_session(11, 21)).await.unwrap();
+        let done = enqueue(&store, 10, 30).await;
+        store.exclude_thread(thread).await.unwrap();
+        assert!(store.is_thread_excluded(thread).await.unwrap());
+        assert_eq!(
+            store.session(thread).await.unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+
+        store.unexclude_thread(thread).await.unwrap();
+        assert!(!store.is_thread_excluded(thread).await.unwrap());
+        assert_eq!(
+            store.session(thread).await.unwrap().unwrap().status,
+            SessionStatus::Active
+        );
+        // Other threads are untouched.
+        assert!(store.session(other).await.unwrap().unwrap().status == SessionStatus::Active);
+        // The kicked turns stay aborted; the retry must not replay them.
+        let outcome = store.next_outcome(thread, done - 1).await.unwrap().unwrap();
+        assert_eq!(outcome.status, TurnStatus::Aborted);
+        assert_eq!(outcome.error.as_deref(), Some("bot was kicked from this thread"));
+        store.pool.close().await;
+
+        let reopened = Store::open(&directory.path().join("bridge.sqlite"))
+            .await
+            .unwrap();
+        assert!(!reopened.is_thread_excluded(thread).await.unwrap());
+        assert_eq!(
+            reopened.session(thread).await.unwrap().unwrap().status,
+            SessionStatus::Active
+        );
+        assert_eq!(
+            reopened.session(other).await.unwrap().unwrap().status,
+            SessionStatus::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn unexclude_thread_keeps_aborted_turn_history_and_is_idempotent() {
+        let (_directory, store) = test_store().await;
+        let thread = ThreadId::new(10);
+        store.create_session(&new_session(10, 20)).await.unwrap();
+        enqueue(&store, 10, 30).await;
+        store.exclude_thread(thread).await.unwrap();
+        // Un-excluding an already-clean thread is a no-op.
+        store.unexclude_thread(ThreadId::new(11)).await.unwrap();
+        store.unexclude_thread(thread).await.unwrap();
+        store.unexclude_thread(thread).await.unwrap();
+        assert!(!store.is_thread_excluded(thread).await.unwrap());
+        assert_eq!(
+            store.session(thread).await.unwrap().unwrap().status,
+            SessionStatus::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_state_is_persisted_across_reopen() {
+        let (directory, store) = test_store().await;
+        assert!(!store.is_paused().await.unwrap());
+        store.set_paused(true).await.unwrap();
+        assert!(store.is_paused().await.unwrap());
+        store.pool.close().await;
+
+        let reopened = Store::open(&directory.path().join("bridge.sqlite"))
+            .await
+            .unwrap();
+        assert!(reopened.is_paused().await.unwrap());
+        reopened.set_paused(false).await.unwrap();
+        assert!(!reopened.is_paused().await.unwrap());
+        reopened.pool.close().await;
+
+        let reopened = Store::open(&directory.path().join("bridge.sqlite"))
+            .await
+            .unwrap();
+        assert!(!reopened.is_paused().await.unwrap());
+        reopened.set_paused(true).await.unwrap();
+        assert!(reopened.is_paused().await.unwrap());
     }
 
     #[tokio::test]
