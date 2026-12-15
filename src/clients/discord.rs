@@ -1030,6 +1030,49 @@ impl ThreadMessenger for DiscordMessenger {
             .await?;
         Ok(())
     }
+    async fn send_image_to_channel(
+        &self,
+        session_thread_id: ThreadId,
+        target_channel_id: ChannelId,
+        data: Vec<u8>,
+        filename: String,
+    ) -> Result<()> {
+        let _access = thread_access(&self.store, session_thread_id).await?;
+        let session = self
+            .store
+            .session(session_thread_id)
+            .await?
+            .context("image send requested for an unknown session")?;
+        let policy = self
+            .config
+            .guild_policy(session.guild_id)
+            .context("image send requested for an unconfigured guild")?;
+        if !policy.allowed_channels.contains(&session.parent_channel_id) {
+            bail!("session parent channel is not authorized for sends");
+        }
+        if target_channel_id != session.parent_channel_id {
+            let channel = self
+                .http
+                .get_channel(SerenityChannelId::new(target_channel_id.get()))
+                .await
+                .context("cannot read target channel")?;
+            let Channel::Guild(channel) = channel else {
+                bail!("target channel is not a guild channel");
+            };
+            if channel.parent_id.map(|id| id.get()) != Some(session.parent_channel_id.get()) {
+                bail!("target channel is not the session's parent channel or a thread under it");
+            }
+        }
+        SerenityChannelId::new(target_channel_id.get())
+            .send_message(
+                &self.http,
+                CreateMessage::new()
+                    .add_file(serenity::all::CreateAttachment::bytes(data, filename))
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        Ok(())
+    }
 
     async fn create_activity(
         &self,

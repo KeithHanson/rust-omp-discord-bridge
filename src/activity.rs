@@ -173,6 +173,16 @@ mod tests {
             unreachable!("activity must use the activity delivery methods")
         }
 
+        async fn send_image_to_channel(
+            &self,
+            _: ThreadId,
+            _: crate::domain::ChannelId,
+            _: Vec<u8>,
+            _: String,
+        ) -> Result<()> {
+            unreachable!("activity must use the activity delivery methods")
+        }
+
         async fn create_thread_from_message(
             &self,
             _: ThreadId,

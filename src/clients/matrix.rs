@@ -341,6 +341,15 @@ impl ThreadMessenger for MatrixMessenger {
     ) -> Result<String> {
         anyhow::bail!("channel uploads are not supported by the Matrix client")
     }
+    async fn send_image_to_channel(
+        &self,
+        _session_thread_id: ThreadId,
+        _target_channel_id: ChannelId,
+        _data: Vec<u8>,
+        _filename: String,
+    ) -> Result<()> {
+        anyhow::bail!("channel image send is not supported by the Matrix client")
+    }
     async fn send_image(&self, thread_id: ThreadId, data: Vec<u8>, filename: String) -> Result<()> {
         let _access = thread_access(&self.store, thread_id).await?;
         let uri = upload_media(&self.http, &data, "image/png", &filename).await?;

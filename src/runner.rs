@@ -204,6 +204,16 @@ pub trait ThreadMessenger: Send + Sync {
         target_channel_id: ChannelId,
         request: UploadRequest,
     ) -> Result<String>;
+    /// Send a rendered table image to a guild channel in the session's parent
+    /// channel (the parent channel itself, or a thread under it). Images are
+    /// mention-suppressed like other bot-posted attachments.
+    async fn send_image_to_channel(
+        &self,
+        session_thread_id: ThreadId,
+        target_channel_id: ChannelId,
+        data: Vec<u8>,
+        filename: String,
+    ) -> Result<()>;
     async fn create_activity(
         &self,
         thread_id: ThreadId,
@@ -932,6 +942,7 @@ impl ThreadQueueRunner {
                 delivery: &delivery,
                 presence,
                 silent: session.silent,
+                message_limit: self.message_limit,
             };
             let control = RunnerControl {
                 runner: self,
@@ -1088,6 +1099,77 @@ struct RunnerUi<'a> {
     delivery: &'a MessageDelivery,
     presence: Option<&'a WorkingPresence>,
     silent: bool,
+    message_limit: usize,
+}
+
+enum ChannelTarget {
+    Parent,
+    Thread(ThreadId),
+}
+
+struct ChannelPost {
+    text_chunks: usize,
+    images: usize,
+    first_message_id: Option<MessageId>,
+}
+
+impl RunnerUi<'_> {
+    /// Render `text` (Markdown tables to PNGs) and deliver every part to the
+    /// channel target. The whole message is rendered and validated before
+    /// anything is sent, so a render failure never posts a half-rendered
+    /// message. A failure of one part surfaces as the tool error; parts sent
+    /// before the failure stay posted (the tool never retries silently).
+    async fn post_channel_parts(
+        &self,
+        target: ChannelTarget,
+        text: &str,
+    ) -> Result<ChannelPost, String> {
+        let parts = crate::table_images::prepare(text, self.message_limit)
+            .await
+            .map_err(|error| format!("unable to render table images: {error:#}"))?;
+        let mut post = ChannelPost {
+            text_chunks: 0,
+            images: 0,
+            first_message_id: None,
+        };
+        for part in parts {
+            match part {
+                crate::table_images::AssistantPart::Text(chunk) => {
+                    post.text_chunks += 1;
+                    match target {
+                        ChannelTarget::Parent => {
+                            let message_id = self
+                                .messenger
+                                .send_channel_message(self.parent_channel_id, &chunk)
+                                .await
+                                .map_err(|error| format!("{error:#}"))?;
+                            if post.first_message_id.is_none() {
+                                post.first_message_id = Some(message_id);
+                            }
+                        }
+                        ChannelTarget::Thread(thread) => {
+                            self.messenger
+                                .send_to_thread(self.thread_id, thread, &chunk)
+                                .await
+                                .map_err(|error| format!("{error:#}"))?;
+                        }
+                    }
+                }
+                crate::table_images::AssistantPart::Image { data, filename } => {
+                    post.images += 1;
+                    let target_channel = match target {
+                        ChannelTarget::Parent => self.parent_channel_id,
+                        ChannelTarget::Thread(thread) => ChannelId::new(thread.get()),
+                    };
+                    self.messenger
+                        .send_image_to_channel(self.thread_id, target_channel, data, filename)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                }
+            }
+        }
+        Ok(post)
+    }
 }
 
 #[async_trait]
@@ -1203,7 +1285,11 @@ impl OmpUi for RunnerUi<'_> {
                 match explicit {
                     Some(explicit_id) => self
                         .messenger
-                        .upload_file_to_channel(self.thread_id, ChannelId::new(explicit_id.get()), request)
+                        .upload_file_to_channel(
+                            self.thread_id,
+                            ChannelId::new(explicit_id.get()),
+                            request,
+                        )
                         .await
                         .map_err(|error| format!("{error:#}")),
                     None => {
@@ -1224,14 +1310,19 @@ impl OmpUi for RunnerUi<'_> {
     }
 
     async fn send_channel_message(&self, text: &str) -> Result<String, String> {
-        let message_id = self
-            .messenger
-            .send_channel_message(self.parent_channel_id, text)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        let post = self.post_channel_parts(ChannelTarget::Parent, text).await?;
+        if post.images == 0 && post.text_chunks == 1 {
+            let Some(message_id) = post.first_message_id else {
+                return Err("message id missing for single-part post".to_owned());
+            };
+            return Ok(format!(
+                "Message posted to the parent channel (message id {})",
+                message_id.get()
+            ));
+        }
         Ok(format!(
-            "Message posted to the parent channel (message id {})",
-            message_id.get()
+            "Message posted to the parent channel ({} text part(s), {} image(s))",
+            post.text_chunks, post.images
         ))
     }
 
@@ -1241,11 +1332,18 @@ impl OmpUi for RunnerUi<'_> {
         thread_id: Option<ThreadId>,
     ) -> Result<String, String> {
         if let Some(target) = thread_id {
-            self.messenger
-                .send_to_thread(self.thread_id, target, text)
-                .await
-                .map_err(|error| format!("{error:#}"))?;
-            return Ok(format!("Message posted to thread {}", target.get()));
+            let post = self
+                .post_channel_parts(ChannelTarget::Thread(target), text)
+                .await?;
+            if post.images == 0 && post.text_chunks == 1 {
+                return Ok(format!("Message posted to thread {}", target.get()));
+            }
+            return Ok(format!(
+                "Message posted to thread {} ({} text part(s), {} image(s))",
+                target.get(),
+                post.text_chunks,
+                post.images
+            ));
         }
         if self.silent {
             return Err(
@@ -1511,6 +1609,7 @@ mod tests {
     struct FakeMessenger {
         sent: Mutex<Vec<String>>,
         channel_sent: Mutex<Vec<(ChannelId, String)>>,
+        channel_images: Mutex<Vec<(ChannelId, String)>>,
         thread_sent: Mutex<Vec<(ThreadId, String)>>,
         channel_uploads: Mutex<Vec<(ChannelId, String)>>,
         converted_threads: Mutex<Vec<(ThreadId, MessageId, ThreadId)>>,
@@ -1602,6 +1701,20 @@ mod tests {
                 .await
                 .push((channel_id, content.to_owned()));
             Ok(MessageId::new(1))
+        }
+
+        async fn send_image_to_channel(
+            &self,
+            _session_thread_id: ThreadId,
+            target_channel_id: ChannelId,
+            _data: Vec<u8>,
+            filename: String,
+        ) -> Result<()> {
+            self.channel_images
+                .lock()
+                .await
+                .push((target_channel_id, filename));
+            Ok(())
         }
 
         async fn create_thread_from_message(
@@ -1738,8 +1851,15 @@ mod tests {
             Ok("[]".to_owned())
         }
 
-        async fn upload_file(&self, _thread_id: ThreadId, request: UploadRequest) -> Result<String> {
-            Ok(format!("ok thread upload of {}", request.path.to_string_lossy()))
+        async fn upload_file(
+            &self,
+            _thread_id: ThreadId,
+            request: UploadRequest,
+        ) -> Result<String> {
+            Ok(format!(
+                "ok thread upload of {}",
+                request.path.to_string_lossy()
+            ))
         }
 
         async fn thread_status(&self, _thread_id: ThreadId, status: &str) -> Result<()> {
@@ -1833,6 +1953,7 @@ mod tests {
             delivery: &delivery,
             presence: Some(&working),
             silent: false,
+            message_limit: 1_900,
         };
         let request = ApprovalRequest {
             title: "Allow?".into(),
@@ -1921,6 +2042,7 @@ mod tests {
             delivery: &delivery,
             presence: Some(&working),
             silent: false,
+            message_limit: 1_900,
         };
         let request = serde_json::json!({
             "type": "extension_ui_request", "id": "form-field", "method": "input",
@@ -3870,6 +3992,7 @@ allowed_root = "{root}"
             delivery: &delivery,
             presence: None,
             silent: true,
+            message_limit: 1_900,
         };
         let error = ui
             .send_thread_message("hi", None)
@@ -3907,6 +4030,7 @@ allowed_root = "{root}"
             delivery: &delivery,
             presence: None,
             silent: true,
+            message_limit: 1_900,
         };
         let response = ui
             .convert_message_to_thread(MessageId::new(42), Some("Screenshot report"))
@@ -3932,6 +4056,7 @@ allowed_root = "{root}"
             delivery: &delivery,
             presence: None,
             silent: true,
+            message_limit: 1_900,
         };
         let path = std::path::PathBuf::from("report.txt");
         let error = ui
@@ -3977,7 +4102,130 @@ allowed_root = "{root}"
             .unwrap();
         assert!(response.contains("channel:7777"), "{response}");
         let channel_uploads = messenger.channel_uploads.lock().await;
-        assert_eq!(channel_uploads.len(), 2, "explicit-thread uploads go through the channel-style path");
+        assert_eq!(
+            channel_uploads.len(),
+            2,
+            "explicit-thread uploads go through the channel-style path"
+        );
         assert_eq!(channel_uploads[1].0, ChannelId::new(7777));
+    }
+
+    #[tokio::test]
+    async fn silent_channel_send_posts_plain_text_without_images() {
+        let messenger = Arc::new(FakeMessenger::default());
+        let activity = ActivityReporter::silent();
+        let (delivery, _receiver) = MessageDelivery::new();
+        let ui = RunnerUi {
+            messenger: messenger.clone(),
+            thread_id: THREAD,
+            parent_channel_id: ChannelId::new(2),
+            activity: &activity,
+            delivery: &delivery,
+            presence: None,
+            silent: true,
+            message_limit: 1_900,
+        };
+        let response = ui.send_channel_message("hello, report").await.unwrap();
+        assert!(response.contains("message id"), "{response}");
+        let sent = messenger.channel_sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, ChannelId::new(2));
+        assert_eq!(sent[0].1, "hello, report");
+        assert!(
+            messenger.channel_images.lock().await.is_empty(),
+            "no image expected for table-free text"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_thread_send_renders_long_text_without_images() {
+        let messenger = Arc::new(FakeMessenger::default());
+        let activity = ActivityReporter::silent();
+        let (delivery, _receiver) = MessageDelivery::new();
+        let ui = RunnerUi {
+            messenger: messenger.clone(),
+            thread_id: THREAD,
+            parent_channel_id: ChannelId::new(2),
+            activity: &activity,
+            delivery: &delivery,
+            presence: None,
+            silent: true,
+            message_limit: 100,
+        };
+        let long_text = "x".repeat(250);
+        let response = ui
+            .send_thread_message(&long_text, Some(ThreadId::new(7777)))
+            .await
+            .unwrap();
+        assert!(response.contains("text part(s)"), "{response}");
+        let sent = messenger.thread_sent.lock().await;
+        assert_eq!(sent.len(), 3, "long text splits across parts");
+        assert!(
+            messenger.channel_images.lock().await.is_empty(),
+            "no image expected for table-free text"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_channel_send_fails_explicitly_when_table_cannot_be_prepared() {
+        // 99 below the 100-character minimum: prepare refuses before the
+        // renderer starts, so no part is sent.
+        let messenger = Arc::new(FakeMessenger::default());
+        let activity = ActivityReporter::silent();
+        let (delivery, _receiver) = MessageDelivery::new();
+        let ui = RunnerUi {
+            messenger: messenger.clone(),
+            thread_id: THREAD,
+            parent_channel_id: ChannelId::new(2),
+            activity: &activity,
+            delivery: &delivery,
+            presence: None,
+            silent: true,
+            message_limit: 99,
+        };
+        let error = ui
+            .send_channel_message("| Item | Description |\n| --- | --- |\n| 1 | 2 |")
+            .await
+            .expect_err("unrenderable table must fail the tool");
+        assert!(error.contains("unable to render table images"), "{error}");
+        assert!(messenger.channel_sent.lock().await.is_empty());
+        assert!(messenger.channel_images.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires uv and system Chromium; exercises the real table renderer"]
+    async fn silent_channel_send_posts_table_images_and_prose_as_parts() {
+        let messenger = Arc::new(FakeMessenger::default());
+        let activity = ActivityReporter::silent();
+        let (delivery, _receiver) = MessageDelivery::new();
+        let ui = RunnerUi {
+            messenger: messenger.clone(),
+            thread_id: THREAD,
+            parent_channel_id: ChannelId::new(2),
+            activity: &activity,
+            delivery: &delivery,
+            presence: None,
+            silent: true,
+            message_limit: 1_900,
+        };
+        let response = ui
+            .send_channel_message(
+                "Before table\n\n| Item | Description |\n| --- | --- |\n| Example | 42 |\n\nAfter table",
+            )
+            .await
+            .unwrap();
+        assert!(response.contains("text part"), "{response}");
+        let sent = messenger.channel_sent.lock().await;
+        let images = messenger.channel_images.lock().await;
+        assert!(
+            sent.iter().any(|(_, text)| text.contains("Before table")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(_, text)| text.contains("After table")),
+            "{sent:?}"
+        );
+        assert_eq!(images.len(), 1, "{sent:?}");
+        assert_eq!(images[0].0, ChannelId::new(2));
     }
 }

@@ -61,6 +61,7 @@ Before the first prompt in each process, the bridge registers `discord_channel_h
 Only `--silent` sessions additionally register the post-to-channel toolset:
 `discord_send_message_channel`, `discord_send_message_thread`, and `discord_convert_message_to_thread`, which post to the parent channel or an explicit bot-created thread (an upload's `target`/`thread_id` arguments are likewise silent-session-only).
 Normal sessions coordinate the output through the bridge itself and receive no channel-target posting tools.
+The `text` of the two send tools is rendered with the same Markdown-table renderer as assistant replies before anything is posted: prose becomes text messages, tables become mention-suppressed PNG attachments, hyperlinks become clickable text URLs, and unrenderable tables fail the tool instead of posting raw Markdown.
 Both history tools require integer `days` from 1 through
 `runtime.discord_history_max_days`. The channel tool reads the managed session's
 authorized parent channel. The thread tool additionally requires `thread_id` as

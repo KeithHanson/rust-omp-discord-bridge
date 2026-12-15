@@ -391,7 +391,14 @@ impl OmpTransport {
                         .await?;
                     }
                 }
-                register_host_tools(&mut input, &mut frames, ui, discord_history_max_days, session.silent).await
+                register_host_tools(
+                    &mut input,
+                    &mut frames,
+                    ui,
+                    discord_history_max_days,
+                    session.silent,
+                )
+                .await
             });
             tokio::select! {
                 biased;
@@ -1572,7 +1579,8 @@ where
     };
     if silent {
         upload_properties["target"] = json!({"type": "string", "enum": ["channel", "thread"]});
-        upload_properties["thread_id"] = json!({"type": "string", "pattern": "^[0-9]+$", "minLength": 1, "maxLength": 20});
+        upload_properties["thread_id"] =
+            json!({"type": "string", "pattern": "^[0-9]+$", "minLength": 1, "maxLength": 20});
     }
     let mut tools = vec![
         json!({
@@ -1638,7 +1646,7 @@ where
             json!({
                 "name": DISCORD_SEND_CHANNEL_MESSAGE_TOOL,
                 "label": "Discord Send Message To Channel",
-                "description": "Post a message to this session's parent Discord channel. Mentions are disabled. Post only content the user authorized sharing; never post credentials, private data, or secrets.",
+                "description": "Post a message to this session's parent Discord channel. Mentions are disabled. Markdown is rendered like any assistant reply: tables become PNG attachments (prose stays text; image hyperlinks become separate text URLs). Post only content the user authorized sharing; never post credentials, private data, or secrets.",
                 "loadMode": "essential",
                 "parameters": {
                     "type": "object",
@@ -1652,7 +1660,7 @@ where
             json!({
                 "name": DISCORD_SEND_THREAD_MESSAGE_TOOL,
                 "label": "Discord Send Message To Thread",
-                "description": "Post a message to this session's current Discord thread, or to an explicit thread created earlier in this session (pass its thread_id). Mentions are disabled. Post only content the user authorized sharing; never post credentials, private data, or secrets.",
+                "description": "Post a message to this session's current Discord thread, or to an explicit thread created earlier in this session (pass its thread_id). Mentions are disabled. Markdown is rendered like any assistant reply: tables become PNG attachments (prose stays text; image hyperlinks become separate text URLs). Post only content the user authorized sharing; never post credentials, private data, or secrets.",
                 "loadMode": "essential",
                 "parameters": {
                     "type": "object",
@@ -4390,7 +4398,8 @@ mod tests {
             .await
             .unwrap();
             let mut frames = FramedRead::new(response_reader, LinesCodec::new());
-            let result = register_host_tools(&mut input, &mut frames, &HistoryUi(false), 30, true).await;
+            let result =
+                register_host_tools(&mut input, &mut frames, &HistoryUi(false), 30, true).await;
             assert_eq!(result.is_ok(), names.as_array().unwrap().len() == 7);
             let mut commands = FramedRead::new(reader, LinesCodec::new());
             let command: Value =
@@ -4480,12 +4489,16 @@ mod tests {
             .await
             .unwrap();
             let mut frames = FramedRead::new(response_reader, LinesCodec::new());
-            let result = register_host_tools(&mut input, &mut frames, &HistoryUi(false), 30, false).await;
+            let result =
+                register_host_tools(&mut input, &mut frames, &HistoryUi(false), 30, false).await;
             assert_eq!(result.is_ok(), expected_ok);
             let mut commands = FramedRead::new(reader, LinesCodec::new());
             let command: Value =
                 serde_json::from_str(&commands.next().await.unwrap().unwrap()).unwrap();
-            let tool_names: Vec<&str> = command["tools"].as_array().unwrap().iter()
+            let tool_names: Vec<&str> = command["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .filter_map(|tool| tool["name"].as_str())
                 .collect();
             assert_eq!(
@@ -4500,7 +4513,11 @@ mod tests {
             let upload = command["tools"][2].clone();
             assert_eq!(upload["name"], DISCORD_UPLOAD_TOOL);
             let mut upload_property_keys: Vec<&str> = upload["parameters"]["properties"]
-                .as_object().unwrap().keys().map(String::as_str).collect();
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
             upload_property_keys.sort_unstable();
             assert_eq!(upload_property_keys, vec!["caption", "path"]);
             assert_eq!(upload["parameters"]["required"], json!(["path"]));

@@ -55,6 +55,15 @@ Wide tables repeat the first column across images, and long tables repeat their
 headers. Images suppress mentions and obey the same thread-exclusion gate as
 text delivery. The original Markdown remains in the saved conversation.
 
+The same renderer applies to the post-to-channel tools available to
+`--silent` sessions: `discord_send_message_channel` and
+`discord_send_message_thread` render the Markdown in their `text` argument
+the same way before anything is sent, sending prose as text parts and tables as
+PNG attachments — images are mention-suppressed and carry no clickable links
+(hyperlinks are posted as separate text URLs). A table that cannot be rendered
+fails the tool with a clear error instead of posting an unrendered table;
+parts sent before a delivery failure stay posted and are never retried.
+
 The bridge embeds `scripts/markdown-table-image.py` and requires `uv`, system
 `chromium`, and `/usr/bin/kill` on the Linux host. The first table render may
 download the pinned Python dependencies into uv's cache. Grant the bot Attach
@@ -835,8 +844,12 @@ This is the primary "publish the result" tool for `--silent` sessions: a silent
 trigger creates no thread, and the AI posts results here. It is available to silent
 sessions only — normal sessions coordinate the output through the bridge, and the AI
 has no channel-target posting tools. The result includes the posted message ID, which
-`discord_convert_message_to_thread` takes as its input. Posting only authorized content: the tool never
+`discord_convert_message_to_thread` takes as its input for single-message posts — a
+rendered multi-part post returns the part counts instead. Posting only authorized content: the tool never
 bypasses the fact that the channel is public to the session's guild.
+`text` supports the same Markdown-with-tables rendering as any assistant reply:
+prose as text parts, tables as mention-suppressed PNG attachments. A table that
+cannot be rendered fails the tool instead of posting an unrendered table.
 
 OMP can call `discord_convert_message_to_thread` with
 `{"message_id":"123456789012345678","name":"Screenshot report"}` to turn a message in the
@@ -847,7 +860,8 @@ messages. The new thread is created in the parent channel where the message live
 Silent sessions only — normal sessions do not get this tool.
 
 OMP can call `discord_send_message_thread` with `{"text":"..."}` to post a message
-to the current managed thread. Mentions are disabled. It also accepts an optional
+to the current managed thread. Mentions are disabled. `text` supports Markdown
+with tables rendered to PNG attachments like any assistant reply. It also accepts an optional
 `thread_id` (the ID returned by `discord_convert_message_to_thread`) for bot-created
 threads — the only thread-targeted send available to silent sessions. Both
 arguments are validated (nonzero decimal string); an explicit thread must be in
