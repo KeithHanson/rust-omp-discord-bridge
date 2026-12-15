@@ -117,6 +117,18 @@ presence displays `Idle · v[VERSION] · [short commit]`; `--version` displays
 Cargo's SemVer package field is internal Rust metadata, not the public release
 version. Container builds copy the same tracked `VERSION` file.
 
+### Release 2026-12-15-1
+
+`--silent` sessions' post-to-channel tools render Markdown tables as PNG
+attachments. `discord_send_message_channel` and `discord_send_message_thread`
+previously posted the `text` argument as raw Markdown, so tables stayed
+unrendered in unattended runs. `text` is now rendered with the same renderer as
+assistant replies before anything is sent: prose goes out as text messages,
+tables as mention-suppressed PNG attachments (hyperlinks as clickable text
+URLs, fenced Markdown examples untouched), and an unrenderable table fails the
+tool instead of posting raw Markdown. A send failure part-way through a posted
+message surfaces as the tool error instead of silently retrying.
+
 ### Release 2026-11-25-2
 
 Waits only for idle turns, not title-status workers, before replacing the
