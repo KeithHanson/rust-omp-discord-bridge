@@ -153,12 +153,28 @@ pub struct AvailableModel {
     pub id: String,
 }
 
+/// A session forked from an existing conversation by OMP. The forked file is
+/// a complete, validated copy of the conversation, so the new thread can start
+/// a fresh conversation on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkedSession {
+    pub path: PathBuf,
+    pub session_id: String,
+}
+
 #[async_trait]
 pub trait AgentTransport: Send + Sync {
     async fn usage(&self) -> anyhow::Result<String>;
     async fn available_models(&self) -> anyhow::Result<Vec<AvailableModel>> {
         anyhow::bail!("model listing is unavailable for this transport")
     }
+    /// Fork the conversation in `resume_path` into a new session file. The
+    /// source transcript is never modified.
+    async fn fork(
+        &self,
+        resume_path: &Path,
+        cwd: &Path,
+    ) -> Result<ForkedSession, OmpTurnError>;
     async fn run_turn(
         &self,
         session: &Session,
@@ -317,6 +333,120 @@ impl OmpTransport {
             kill_process(&mut process).await?;
         }
         result
+    }
+
+    /// Fork a saved session into a new file with OMP's own session-fork logic,
+    /// then close the ephemeral OMP process. The source transcript is never
+    /// modified, so the origin thread keeps its conversation.
+    pub async fn fork_session(
+        &self,
+        resume_path: &Path,
+        cwd: &Path,
+    ) -> Result<ForkedSession, OmpTurnError> {
+        let resume_path = self.validate_resume_path(resume_path).await?;
+        let mut process = bounded(
+            STARTUP_TIMEOUT,
+            "spawning OMP",
+            self.spawn(Some(&resume_path), cwd, None),
+        )
+        .await?;
+        let result = async {
+            let mut frames = take_frames(&mut process)?;
+            let mut input = BufWriter::new(process.stdin.take().ok_or_else(|| {
+                OmpTurnError::Protocol("OMP stdin is unavailable".to_owned())
+            })?);
+            let forked = self.fork_protocol(&mut input, &mut frames).await?;
+            drop(input);
+            finish_process(&mut process, frames, "OMP fork").await?;
+            Ok(forked)
+        }
+        .await;
+        if result.is_err() {
+            kill_process(&mut process).await?;
+        }
+        result
+    }
+
+    /// The fork handshake: expect `ready`, ask OMP to fork, then ask for
+    /// `get_state` to learn the new session file and id. Any non-fork frame
+    /// is ignored; the process may still emit lifecycle frames during the
+    /// switch.
+    async fn fork_protocol<W, R>(
+        &self,
+        input: &mut BufWriter<W>,
+        frames: &mut FramedRead<R, LinesCodec>,
+    ) -> Result<ForkedSession, OmpTurnError>
+    where
+        W: AsyncWrite + Unpin + Send,
+        R: AsyncRead + Unpin + Send,
+    {
+        bounded(STARTUP_TIMEOUT, "initializing OMP RPC", expect_ready(frames)).await?;
+        // Whole-session fork: no entryId. A busy session is refused with a
+        // `session_busy`-style failure response by OMP, not by the bridge.
+        send_frame(input, &json!({ "id": "fork-1", "type": "fork" })).await?;
+        loop {
+            let frame = bounded(IO_TIMEOUT, "waiting for the OMP fork", async {
+                next_frame(frames.next().await, false)
+            })
+            .await?;
+            if frame.get("type").and_then(Value::as_str) != Some("response")
+                || frame.get("id").and_then(Value::as_str) != Some("fork-1")
+            {
+                continue;
+            }
+            if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                let error = frame
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OMP rejected the fork")
+                    .to_owned();
+                return Err(OmpTurnError::Rejected(error));
+            }
+            let data = frame.get("data").cloned().unwrap_or(Value::Null);
+            if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                return Err(OmpTurnError::Rejected("fork was cancelled".to_owned()));
+            }
+            // get_state is the authoritative answer for the forked file and id.
+            send_frame(input, &json!({ "id": "state-1", "type": "get_state" })).await?;
+            loop {
+                let frame = bounded(IO_TIMEOUT, "waiting for the forked session state", async {
+                    next_frame(frames.next().await, false)
+                })
+                .await?;
+                if frame.get("type").and_then(Value::as_str) != Some("response")
+                    || frame.get("id").and_then(Value::as_str) != Some("state-1")
+                {
+                    continue;
+                }
+                if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                    let error = frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("OMP get_state failed")
+                        .to_owned();
+                    return Err(OmpTurnError::Uncertain(error));
+                }
+                let data = frame.get("data").cloned().ok_or_else(|| {
+                    OmpTurnError::Protocol("OMP get_state omitted data".to_owned())
+                })?;
+                let path = data.get("sessionFile").and_then(Value::as_str).ok_or_else(|| {
+                    OmpTurnError::Uncertain("OMP has no persistent session file".to_owned())
+                })?;
+                let path = bounded(
+                    IO_TIMEOUT,
+                    "validating the forked OMP session",
+                    self.validate_result_path(Path::new(path)),
+                )
+                .await?;
+                let session_id = data.get("sessionId").and_then(Value::as_str).ok_or_else(|| {
+                    OmpTurnError::Protocol("OMP state omitted sessionId".to_owned())
+                })?;
+                return Ok(ForkedSession {
+                    path,
+                    session_id: session_id.to_owned(),
+                });
+            }
+        }
     }
 
     pub async fn run_turn(
@@ -1048,6 +1178,14 @@ impl AgentTransport for OmpTransport {
 
     async fn available_models(&self) -> anyhow::Result<Vec<AvailableModel>> {
         OmpTransport::available_models(self).await
+    }
+
+    async fn fork(
+        &self,
+        resume_path: &Path,
+        cwd: &Path,
+    ) -> Result<ForkedSession, OmpTurnError> {
+        OmpTransport::fork_session(self, resume_path, cwd).await
     }
 
     async fn run_turn(
@@ -4581,5 +4719,164 @@ model = "openai/old"
             arguments.contains("--model\nrtx-inkling/inkling-2-mini\n"),
             "{arguments}"
         );
+    }
+
+    fn fork_transport(directory: &Path) -> OmpTransport {
+        OmpTransport::new(
+            OmpConfig {
+                executable: PathBuf::from("unused-in-memory-fork"),
+                session_dir: directory.to_owned(),
+                allowed_root: directory.to_owned(),
+                model: None,
+                title_model: None,
+                thinking_level: None,
+            },
+            Duration::from_secs(60),
+            1_024,
+            30,
+        )
+    }
+
+    #[tokio::test]
+    async fn fork_returns_the_persisted_session_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = fork_transport(directory.path());
+        let (client, server) = tokio::io::duplex(16_384);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let new_path = directory.path().join("forked-session.jsonl");
+        let forked = {
+            let new_path = new_path.clone();
+            async move {
+                let mut commands = FramedRead::new(
+                    server_read,
+                    LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES),
+                );
+                let mut events = BufWriter::new(server_write);
+                send_frame(
+                    &mut events,
+                    &json!({"type": "ready", "supportedProtocolVersions": [1, 2]}),
+                )
+                .await
+                .unwrap();
+                let command = next_frame(commands.next().await, false).unwrap();
+                assert_eq!(command, json!({"id": "fork-1", "type": "fork"}));
+                send_frame(
+                    &mut events,
+                    &json!({"type": "response", "id": "fork-1", "success": true, "data": {"cancelled": false}}),
+                )
+                .await
+                .unwrap();
+                // An unrelated frame must not disturb correlation.
+                send_frame(
+                    &mut events,
+                    &json!({"type": "session_switch", "reason": "fork"}),
+                )
+                .await
+                .unwrap();
+                let state = next_frame(commands.next().await, false).unwrap();
+                assert_eq!(state, json!({"id": "state-1", "type": "get_state"}));
+                send_frame(
+                    &mut events,
+                    &json!({
+                        "type": "response", "id": "state-1", "success": true,
+                        "data": {"sessionFile": new_path.to_string_lossy(), "sessionId": "forked-1", "isSettled": true},
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let mut input = BufWriter::new(client_write);
+        let mut frames =
+            FramedRead::new(client_read, LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES));
+        let (result, ()) = tokio::join!(
+            transport.fork_protocol(&mut input, &mut frames),
+            forked
+        );
+        let result = result.unwrap();
+        assert_eq!(result.session_id, "forked-1");
+        let canonical_dir = tokio::fs::canonicalize(directory.path()).await.unwrap();
+        assert_eq!(result.path, canonical_dir.join("forked-session.jsonl"));
+    }
+
+    #[tokio::test]
+    async fn fork_reports_a_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = fork_transport(directory.path());
+        let (client, server) = tokio::io::duplex(16_384);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let cancelled = {
+            async move {
+                let mut commands = FramedRead::new(
+                    server_read,
+                    LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES),
+                );
+                let mut events = BufWriter::new(server_write);
+                send_frame(
+                    &mut events,
+                    &json!({"type": "ready", "supportedProtocolVersions": [1, 2]}),
+                )
+                .await
+                .unwrap();
+                next_frame(commands.next().await, false).unwrap();
+                send_frame(
+                    &mut events,
+                    &json!({"type": "response", "id": "fork-1", "success": true, "data": {"cancelled": true}}),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let mut input = BufWriter::new(client_write);
+        let mut frames =
+            FramedRead::new(client_read, LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES));
+        let (result, ()) = tokio::join!(
+            transport.fork_protocol(&mut input, &mut frames),
+            cancelled
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("fork was cancelled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fork_reports_a_rejection() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = fork_transport(directory.path());
+        let (client, server) = tokio::io::duplex(16_384);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let rejected = {
+            async move {
+                let mut commands = FramedRead::new(
+                    server_read,
+                    LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES),
+                );
+                let mut events = BufWriter::new(server_write);
+                send_frame(
+                    &mut events,
+                    &json!({"type": "ready", "supportedProtocolVersions": [1, 2]}),
+                )
+                .await
+                .unwrap();
+                next_frame(commands.next().await, false).unwrap();
+                send_frame(
+                    &mut events,
+                    &json!({"type": "response", "id": "fork-1", "success": false, "error": "session is busy"}),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let mut input = BufWriter::new(client_write);
+        let mut frames =
+            FramedRead::new(client_read, LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES));
+        let (result, ()) = tokio::join!(
+            transport.fork_protocol(&mut input, &mut frames),
+            rejected
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("session is busy"), "{error}");
     }
 }

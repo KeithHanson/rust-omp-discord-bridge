@@ -203,6 +203,20 @@ message, no further nudge is sent; the run settles as before.
 Whether a message actually reaches the thread remains best-effort, as with all
 assistant output; delivery failures are logged, never promoted into turn failures.
 
+## Fork
+
+The `fork` command creates a new session file from the source session; the
+source is never modified. The bridge forks the whole session (no `entryId`)
+against the thread's saved session, then issues `get_state` to learn the new
+`sessionFile` and `sessionId`. The new path is canonicalized and must resolve
+beneath the configured session directory, like a resumed path, or the fork is
+reported as a protocol failure. A busy session is refused with OMP's own
+failure response. After a successful fork, the bridge closes stdin, drains
+stdout to EOF, and reaps OMP — the same shutdown as a normal turn. A fork
+process that stops emitting frames, exits too early, or exceeds the same
+readiness and IO deadlines as a turn is reported as uncertain, not forgotten;
+the source session is left untouched.
+
 ## Cancellation and shutdown
 
 `stop` first marks the Discord session stopped, then sends RPC `abort` to an active process. The bridge waits up to 15 seconds for all correlated prompt outcomes and a settled session. A missing outcome or unsettled session is uncertain, because tools may already have changed external state; an uncorrelated `agent_end` alone is not completion.

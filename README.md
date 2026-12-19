@@ -16,7 +16,7 @@ Discord maps one thread to one OMP conversation. Matrix supports room-scoped con
 - Discord interactive prompts and reply-based Matrix prompts, with answers returned to the waiting call;
 - one stationary activity card per active conversation run, including replacement turns, with assistant messages delivered as they complete;
 - minute-based topic/status title review, rate-limit-aware refresh, and queue-idle completion;
-- `status`, `models`, `model`, `stop`, `new`, and targeted `@Bot kick` controls inside threads;
+- `status`, `models`, `model`, `stop`, `new`, `fork`, and targeted `@Bot kick` controls inside threads;
 - duplicate client event rejection;
 - restart recovery that marks interrupted turns uncertain instead of replaying them;
 - one-shot nudge to the LLM when a durable turn ends without a terminal assistant message (completed or aborted), so the model is told it stopped short of a final response (see docs/omp-rpc.md);
@@ -765,7 +765,7 @@ human messages handled by that bridge. The counter survives daemon restarts and
 is updated atomically with admission. Duplicate deliveries and replayed older
 human messages do not replenish the budget. At the limit, an authorized human
 must speak again before
-bot exchanges can resume. Bot messages cannot invoke `status`, `models`, `model`, `stop`, `new`, or `kick`,
+bot exchanges can resume. Bot messages cannot invoke `status`, `models`, `model`, `stop`, `new`, `fork`, or `kick`,
 or approve tool calls, even if a bot ID appears in the human-user allowlist.
 
 Any bot with access to an allowed channel can request OMP work by mentioning this
@@ -926,6 +926,11 @@ Thread controls must be the complete message:
   does not change the session's own override). Requires an idle session;
 - `stop` — stop the thread and cancel its active turn;
 - `new` — after the active turn stops, discard queued turns and start a fresh OMP session;
+- `fork` — fork this thread's OMP session into a new session file and wire it up
+  in a new sibling thread in the same channel: the new thread is created with
+  the link to this thread as its first message, and the forked session resumes
+  from the forked file from then on. The origin thread is left untouched.
+  Requires an idle thread with a saved session; otherwise the fork is refused;
 - `@Bot kick` — an authorized human mentions the specific bot and sends `kick`
   (or `/kick`) as the rest of the message. The bridge permanently excludes itself
   from this thread, cancels active work, discards queued work, and leaves without

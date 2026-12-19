@@ -2092,7 +2092,7 @@ impl DiscordHandler {
         send_without_mentions(
             http,
             input.thread_id,
-            "OMP session created. Controls: `status`, `models`, `model provider/model`, `model default`, `model default provider/model`, `stop`, `new`, and `@Bot kick` (humans only).",
+            "OMP session created. Controls: `status`, `models`, `model provider/model`, `model default`, `model default provider/model`, `stop`, `new`, `fork`, and `@Bot kick` (humans only).",
         )
         .await?;
         if matches!(
@@ -2110,6 +2110,82 @@ impl DiscordHandler {
             self.runner.poke(input.thread_id).await;
         }
         Ok(())
+    }
+
+    /// Fork the thread's OMP session into a new file, create a sibling thread
+    /// for it, and post the link to the origin thread as that thread's first
+    /// message. The origin session and thread are never modified.
+    async fn fork_into_new_thread(
+        &self,
+        http: &Http,
+        message: &Message,
+        session: &crate::domain::Session,
+    ) -> Result<String> {
+        let forked = self.runner.fork_session(session.thread_id).await?;
+
+        let origin_name = match http
+            .get_channel(SerenityChannelId::new(session.thread_id.get()))
+            .await
+        {
+            Ok(Channel::Guild(channel)) => channel.name.clone(),
+            _ => "unnamed thread".to_owned(),
+        };
+        let origin_link = format!(
+            "https://discord.com/channels/{}/{}",
+            session.guild_id.get(),
+            session.thread_id.get()
+        );
+        let builder = CreateThread::new(format!("🧵 Forked from {origin_name}"))
+            .kind(ChannelType::PublicThread)
+            .auto_archive_duration(AutoArchiveDuration::from(
+                self.config
+                    .discord
+                    .as_ref()
+                    .expect("Discord configuration is required")
+                    .thread_auto_archive_minutes,
+            ))
+            .audit_log_reason("OMP Discord bridge fork");
+        let thread = builder
+            .execute(
+                http,
+                (
+                    SerenityChannelId::new(session.parent_channel_id.get()),
+                    None::<serenity::all::MessageId>,
+                ),
+            )
+            .await
+            .context("failed to create Discord thread for the fork")?;
+        let input = NewSession {
+            thread_id: ThreadId::new(thread.id.get()),
+            guild_id: session.guild_id,
+            parent_channel_id: session.parent_channel_id,
+            trigger_message_id: MessageId::new(message.id.get()),
+            cwd: session.cwd.clone(),
+            created_by_user_id: UserId::new(message.author.id.get()),
+            silent: session.silent,
+        };
+        match self.store.create_session(&input).await? {
+            CreateSessionResult::Created(_) => {}
+            CreateSessionResult::Existing(_) => {
+                let _ = thread.id.delete(http).await;
+                bail!("a thread already exists for the forked session");
+            }
+        }
+        self.store
+            .set_session_path(input.thread_id, &forked.path)
+            .await?;
+        send_without_mentions(
+            http,
+            input.thread_id,
+            &format!("Forked from {origin_link}"),
+        )
+        .await?;
+        let link = format!(
+            "https://discord.com/channels/{}/{}",
+            session.guild_id.get(),
+            thread.id.get()
+        );
+        Ok(link)
     }
 
     async fn handle_thread_message(
@@ -2174,6 +2250,27 @@ impl DiscordHandler {
                     }
                     Err(error) => {
                         send_without_mentions(http, session.thread_id, &error.to_string()).await?;
+                    }
+                }
+                return Ok(());
+            }
+            Some(Control::Fork) => {
+                match self.fork_into_new_thread(http, message, session).await {
+                    Ok(link) => {
+                        send_without_mentions(
+                            http,
+                            session.thread_id,
+                            &format!("Forked into {link}"),
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        send_without_mentions(
+                            http,
+                            session.thread_id,
+                            &format!("Cannot fork: {error}"),
+                        )
+                        .await?;
                     }
                 }
                 return Ok(());
@@ -2368,6 +2465,7 @@ enum Control {
     Status,
     Stop,
     New,
+    Fork,
     Kick,
     Models,
     Model(String),
@@ -2391,6 +2489,7 @@ fn parse_control(content: &str) -> Option<Control> {
         "status" if argument.is_empty() => Some(Control::Status),
         "stop" | "abort" if argument.is_empty() => Some(Control::Stop),
         "new" if argument.is_empty() => Some(Control::New),
+        "fork" if argument.is_empty() => Some(Control::Fork),
         "kick" if argument.is_empty() => Some(Control::Kick),
         _ => None,
     }
@@ -4629,6 +4728,146 @@ mod tests {
         assert!(requests.join().unwrap().is_empty());
     }
 
+    #[derive(Debug)]
+    struct MockForkTransport;
+
+    #[async_trait]
+    impl crate::omp::AgentTransport for MockForkTransport {
+        async fn usage(&self) -> anyhow::Result<String> {
+            anyhow::bail!("usage unavailable in fork fixture")
+        }
+
+        async fn fork(
+            &self,
+            resume_path: &std::path::Path,
+            _cwd: &std::path::Path,
+        ) -> Result<crate::omp::ForkedSession, crate::omp::OmpTurnError> {
+            Ok(crate::omp::ForkedSession {
+                path: resume_path.with_extension("forked.jsonl"),
+                session_id: "forked-session".into(),
+            })
+        }
+
+        async fn run_turn(
+            &self,
+            _session: &crate::domain::Session,
+            _input: crate::omp::TurnInput<'_>,
+            _cancellation: tokio_util::sync::CancellationToken,
+            _ui: &dyn crate::omp::OmpUi,
+        ) -> Result<crate::omp::OmpTurnResult, crate::omp::OmpTurnError> {
+            Err(crate::omp::OmpTurnError::Protocol(
+                "the fork fixture's run_turn is never called".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_creates_a_new_thread_first_message_links_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let new_channel = {
+            let mut channel = routing_channel();
+            channel.id = SerenityChannelId::new(30);
+            channel.name = "🧵 Forked from fork me".into();
+            channel.guild_id = serenity::all::GuildId::new(1);
+            serde_json::to_value(channel).unwrap()
+        };
+        let message = serde_json::to_value(routing_message(true, "first")).unwrap();
+        let (http, requests) = discord_api(vec![
+            ("GET", "/channels/3", 200, serde_json::to_value(routing_channel()).unwrap()),
+            ("POST", "/channels/2/threads", 200, new_channel),
+            ("POST", "/channels/30/messages", 200, message.clone()),
+            ("POST", "/channels/3/messages", 200, message.clone()),
+        ]);
+        let config = Arc::new(routing_config(root.path()));
+        let store = Store::open(&config.runtime.database_path).await.unwrap();
+        let approvals = Arc::new(ApprovalBroker::default());
+        let prompts = Arc::new(PromptBroker::default());
+        let messenger = Arc::new(DiscordMessenger {
+            title_http: TitleHttp::new(&http).unwrap(),
+            reviewer: Arc::new(TitleReviewer::new(config.omp.clone(), store.clone())),
+            http: http.clone(),
+            config: config.clone(),
+            store: store.clone(),
+            approvals: approvals.clone(),
+            prompts: prompts.clone(),
+            titles: Mutex::new(HashMap::new()),
+        });
+        let runner = ThreadQueueRunner::new(
+            store.clone(),
+            Arc::new(MockForkTransport),
+            messenger,
+            1900,
+            0,
+        );
+        let handler = DiscordHandler {
+            config,
+            store,
+            runner,
+            approvals,
+            prompts,
+            bot_user_id: Arc::new(AtomicU64::new(9)),
+            presence_target: watch::channel(None).0,
+            admission: Arc::new(tokio::sync::RwLock::new(())),
+        };
+
+        let session_path = root.path().join("saved.jsonl");
+        handler
+            .store
+            .create_session(&NewSession {
+                thread_id: ThreadId::new(3),
+                guild_id: GuildId::new(1),
+                parent_channel_id: ChannelId::new(2),
+                trigger_message_id: MessageId::new(99),
+                cwd: root.path().to_path_buf(),
+                created_by_user_id: UserId::new(7),
+                silent: false,
+            })
+            .await
+            .unwrap();
+        handler
+            .store
+            .set_session_path(ThreadId::new(3), &session_path)
+            .await
+            .unwrap();
+
+        handler
+            .handle_message(&http, &routing_message(false, "<@9> fork"))
+            .await
+            .unwrap();
+
+        let forked_session = handler
+            .store
+            .session(ThreadId::new(30))
+            .await
+            .unwrap()
+            .expect("forked thread must have a session");
+        assert_eq!(
+            forked_session.omp_session_path.as_deref(),
+            Some(session_path.with_extension("forked.jsonl").as_path())
+        );
+        assert_eq!(forked_session.parent_channel_id, ChannelId::new(2));
+        assert_eq!(forked_session.cwd, root.path().to_path_buf());
+        // Origin session and path are untouched.
+        let origin = handler.store.session(ThreadId::new(3)).await.unwrap().unwrap();
+        assert_eq!(origin.omp_session_path.as_deref(), Some(session_path.as_path()));
+
+        let bodies = requests.join().unwrap();
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(
+            bodies[2]["content"].as_str().unwrap(),
+            "Forked from https://discord.com/channels/1/3"
+        );
+        assert_eq!(
+            bodies[3]["content"].as_str().unwrap(),
+            "Forked into https://discord.com/channels/1/30"
+        );
+        assert_eq!(
+            bodies[1]["type"],
+            serde_json::json!(11),
+            "fork creates a public thread"
+        );
+    }
+
     #[tokio::test]
     async fn model_default_control_clears_override_without_enqueuing_a_turn() {
         let root = tempfile::tempdir().unwrap();
@@ -4911,6 +5150,10 @@ mod tests {
             parse_control("model default anthropic/claude-sonnet-4-5"),
             Some(Control::Model("default anthropic/claude-sonnet-4-5".into()))
         );
+        assert_eq!(parse_control("fork"), Some(Control::Fork));
+        assert_eq!(parse_control(" /FORK "), Some(Control::Fork));
+        assert_eq!(parse_control("fork please"), None);
+        assert_eq!(addressed_control("<@9> fork", 9), Some(Control::Fork));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::{
     domain::{ChannelId, ConversationId, MessageId, SessionStatus, ThreadId, Turn, TurnStatus},
     live_config::LiveConfig,
     omp::{
-        AgentTransport, ApprovalRequest, OmpTurnError, OmpUi, TurnControl, TurnInput,
+        AgentTransport, ApprovalRequest, ForkedSession, OmpTurnError, OmpUi, TurnControl, TurnInput,
         UploadRequest, UploadTarget,
     },
     presence::{PresenceSnapshot, PresenceTracker, WorkingPresence},
@@ -640,6 +640,32 @@ impl ThreadQueueRunner {
         let discarded = self.store.reset_session(thread_id).await?;
         self.poke(thread_id).await;
         Ok(discarded)
+    }
+
+    /// Fork the saved OMP session into a new file, keeping this thread's own
+    /// conversation untouched. Requires an idle thread with a persisted session.
+    pub async fn fork_session(&self, thread_id: ThreadId) -> Result<ForkedSession> {
+        if self.store.is_thread_excluded(thread_id).await? {
+            bail!("the bot has been kicked from this thread");
+        }
+        let session = self
+            .store
+            .session(thread_id)
+            .await?
+            .context("no OMP session is mapped to this thread")?;
+        let Some(path) = session.omp_session_path.as_deref() else {
+            bail!("nothing to fork yet: this thread has no saved OMP session");
+        };
+        if self.active.lock().unwrap().contains_key(&session.conversation_id) {
+            bail!("stop the active OMP turn and wait for it to finish before forking");
+        }
+        if self.store.counts(thread_id).await?.running > 0 {
+            bail!("stop the active OMP turn and wait for it to finish before forking");
+        }
+        self.transport
+            .fork(path, &session.cwd)
+            .await
+            .context("OMP fork failed")
     }
 
     pub async fn models(&self, thread_id: ThreadId) -> Result<String> {
@@ -1497,6 +1523,17 @@ mod tests {
     impl AgentTransport for ControlledTransport {
         async fn usage(&self) -> anyhow::Result<String> {
             Ok("OpenAI/Codex quota usage: Weekly: 20.0% used; resets <t:1795021679:F>".into())
+        }
+
+        async fn fork(
+            &self,
+            resume_path: &std::path::Path,
+            _cwd: &std::path::Path,
+        ) -> Result<crate::omp::ForkedSession, OmpTurnError> {
+            Ok(crate::omp::ForkedSession {
+                path: resume_path.with_extension("forked.jsonl"),
+                session_id: "forked-1".into(),
+            })
         }
 
         async fn available_models(&self) -> Result<Vec<AvailableModel>> {
@@ -2934,6 +2971,16 @@ mod tests {
                 anyhow::bail!("usage unavailable in burst fixture")
             }
 
+            async fn fork(
+                &self,
+                _resume_path: &std::path::Path,
+                _cwd: &std::path::Path,
+            ) -> Result<crate::omp::ForkedSession, OmpTurnError> {
+                Err(OmpTurnError::Protocol(
+                    "fork unavailable in burst fixture".into(),
+                ))
+            }
+
             async fn run_turn(
                 &self,
                 _session: &crate::domain::Session,
@@ -3577,6 +3624,68 @@ mod tests {
             store.next_outcome(THREAD, 0).await.unwrap().unwrap().status,
             TurnStatus::Done
         );
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_active_work_and_forks_an_idle_thread() {
+        let (_directory, store) = fixture().await;
+        let (observed, mut incoming) = mpsc::unbounded_channel();
+        let (waiting, mut waits) = mpsc::unbounded_channel();
+        let mut transport = ControlledTransport::new(observed, false);
+        transport.waiting = Some(waiting);
+        let transport = Arc::new(transport);
+        let runner = ThreadQueueRunner::new(
+            store.clone(),
+            transport.clone(),
+            Arc::new(FakeMessenger::default()),
+            1_900,
+            1,
+        );
+
+        let first = enqueue(&store, 20).await;
+        runner.poke(THREAD).await;
+        assert_eq!(received(&mut incoming).await, first);
+        assert_eq!(received(&mut waits).await, first);
+        let error = runner.fork_session(THREAD).await.unwrap_err();
+        assert!(error.to_string().contains("stop the active OMP turn"));
+
+        transport.finish.add_permits(1);
+        idle(&runner).await;
+        let saved = store
+            .session(THREAD)
+            .await
+            .unwrap()
+            .unwrap()
+            .omp_session_path
+            .unwrap();
+
+        let forked = runner.fork_session(THREAD).await.unwrap();
+        assert_eq!(forked.session_id, "forked-1");
+        assert_eq!(forked.path, std::path::PathBuf::from("/tmp/fake-session.forked.jsonl"));
+        // Origin conversation and session file are untouched by the fork.
+        assert_eq!(
+            store.session(THREAD).await.unwrap().unwrap().omp_session_path.as_deref(),
+            Some(saved.as_path())
+        );
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn fork_requires_a_saved_session() {
+        let (_directory, store) = fixture().await;
+        let (observed, mut incoming) = mpsc::unbounded_channel();
+        let transport = Arc::new(ControlledTransport::new(observed, false));
+        let runner = ThreadQueueRunner::new(
+            store.clone(),
+            transport,
+            Arc::new(FakeMessenger::default()),
+            1_900,
+            1,
+        );
+        let error = runner.fork_session(THREAD).await.unwrap_err();
+        assert!(error.to_string().contains("nothing to fork yet"));
+        runner.poke(THREAD).await;
+        assert!(incoming.try_recv().is_err());
     }
 
     #[tokio::test]
