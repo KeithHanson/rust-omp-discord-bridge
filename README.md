@@ -117,6 +117,15 @@ presence displays `Idle · v[VERSION] · [short commit]`; `--version` displays
 Cargo's SemVer package field is internal Rust metadata, not the public release
 version. Container builds copy the same tracked `VERSION` file.
 
+### Release 2026-12-19-1
+
+Threads can fork their OMP session into a new sibling thread. An idle thread with
+a saved session can send `fork`; the whole session (no `entryId`) is forked into
+a new session file, a sibling thread is created in the same channel with the
+link to the origin thread as its first message, and the forked session resumes
+from the forked file from then on. The origin thread and session are never
+modified. Busy sessions and threads without a saved session are refused.
+
 ### Release 2026-12-15-1
 
 `--silent` sessions' post-to-channel tools render Markdown tables as PNG
