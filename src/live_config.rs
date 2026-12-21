@@ -117,7 +117,19 @@ pub fn spawn_watcher(path: PathBuf, config: LiveConfig) -> Result<tokio::task::J
         let _watcher = watcher;
         while let Some(event) = receiver.recv().await {
             let relevant = match event {
-                Ok(event) => event.paths.iter().any(|changed| changed == &watched_path),
+                Ok(event) => {
+                    // The reload below opens the config file, which fires an
+                    // OPEN event on it. Ignore those or the watcher reloads
+                    // itself forever and spams the log.
+                    if matches!(
+                        event.kind,
+                        notify::event::EventKind::Access(notify::event::AccessKind::Open(_))
+                    ) {
+                        false
+                    } else {
+                        event.paths.iter().any(|changed| changed == &watched_path)
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "configuration watcher error");
                     false
