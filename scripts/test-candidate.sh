@@ -216,7 +216,15 @@ printf 'Binary replaced: %s\n' "$stable_binary"
 
 # --- Start the test bot ----------------------------------------------------------
 
-nohup "$stable_binary" --config "$config_file" run > "$state_dir/bridge.log" 2>&1 &
+# Clean environment: a dedicated process must not inherit agent or
+# tool env vars (PI_SESSION_FILE, OMP_*, CI, etc.) and must not auto-update
+# into the production release. Mirror the production service's minimal env.
+nohup env -i \
+    HOME="$HOME" \
+    PATH="/home/hephaestus/.local/share/mise/installs/oh-my-pi/latest:/home/hephaestus/.local/share/mise/shims:/home/hephaestus/.cargo/bin:/home/hephaestus/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
+    RUST_LOG=info \
+    OMP_CLIENT_BRIDGE_AUTO_UPDATE=false \
+    "$stable_binary" --config "$config_file" run < /dev/null > "$state_dir/bridge.log" 2>&1 &
 test_pid=$!
 printf 'Starting test bot (PID %s) ...\n' "$test_pid"
 
