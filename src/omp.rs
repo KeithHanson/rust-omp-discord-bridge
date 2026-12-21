@@ -5266,7 +5266,10 @@ model = "openai/old"
             },
             Duration::from_secs(60),
             1_024,
-            30,
+            HistoryLimits {
+                max_days: 30,
+                max_messages: 5_000,
+            },
         )
     }
 

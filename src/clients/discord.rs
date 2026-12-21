@@ -5659,6 +5659,7 @@ mod tests {
         let prompts = Arc::new(PromptBroker::default());
         let messenger = Arc::new(DiscordMessenger {
             title_http: TitleHttp::new(&http).unwrap(),
+            search_http: SearchHttp::new(&http).unwrap(),
             reviewer: Arc::new(TitleReviewer::new(config.omp.clone(), store.clone())),
             http: http.clone(),
             config: config.clone(),
