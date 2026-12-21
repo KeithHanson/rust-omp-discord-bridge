@@ -117,6 +117,12 @@ presence displays `Idle · v[VERSION] · [short commit]`; `--version` displays
 Cargo's SemVer package field is internal Rust metadata, not the public release
 version. Container builds copy the same tracked `VERSION` file.
 
+### Release 2026-12-21-1
+
+History tools are paginated. `discord_channel_history`, `discord_thread_history`, and `discord_search` now accept `limit` (default 100, max the configured per-page cap), `before` (a message ID snowflake string), and `query` (a case-insensitive substring filter on content or author name). Each call returns a page of up to `limit` matching messages in chronological order, bounded by the configured byte limit, with `page_has_more` and `next_before` (the oldest message ID in the page). Pass `before` = `next_before` to read the page strictly older than it; an empty page means the scope is exhausted. Filtering happens before the limit, so a query page contains the newest matching messages rather than the newest messages — pages more thoroughly by paging through `before` until `page_has_more` is false.
+
+`discord_search` queries Discord's native server-wide guild search (GET `/guilds/{id}/messages/search`) for this session's parent channel or an explicit thread in the session's parent channel (`thread_id`), and returns chronological matching messages with `total_results` (may be inaccurate), `returned_count`, and `next_before`. Discord caps search pages at 25 messages; this tool does not bound days and does not return non-matching messages. If the guild index is not ready, search fails explicitly with the retry time; it never returns partial results.
+
 ### Release 2026-12-19-1
 
 Threads can fork their OMP session into a new sibling thread. An idle thread with
