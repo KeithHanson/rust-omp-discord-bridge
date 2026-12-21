@@ -7,7 +7,7 @@ use omp_client_bridge::{
     config::AppConfig,
     control,
     live_config::{LiveConfig, spawn_watcher},
-    omp::OmpTransport,
+    omp::{HistoryLimits, OmpTransport},
     store::Store,
     threadwatch,
 };
@@ -121,7 +121,11 @@ async fn execute(cli: Cli) -> Result<()> {
             config.omp,
             Duration::from_secs(config.runtime.turn_timeout_seconds),
             config.runtime.max_response_bytes,
-            config.runtime.discord_history_max_days,
+            HistoryLimits {
+                max_days: config.runtime.discord_history_max_days,
+                max_messages: u32::try_from(config.runtime.discord_history_max_messages)
+                    .expect("configured Discord history message limit exceeds u32"),
+            },
         );
         tokio::time::timeout(Duration::from_secs(30), transport.probe())
             .await
@@ -238,7 +242,11 @@ async fn execute(cli: Cli) -> Result<()> {
                 config.omp,
                 Duration::from_secs(config.runtime.turn_timeout_seconds),
                 config.runtime.max_response_bytes,
-                config.runtime.discord_history_max_days,
+                HistoryLimits {
+                    max_days: config.runtime.discord_history_max_days,
+                    max_messages: u32::try_from(config.runtime.discord_history_max_messages)
+                        .expect("configured Discord history message limit exceeds u32"),
+                },
             );
             transport.probe().await?;
             println!("configuration, SQLite, client tokens, and OMP RPC startup are valid");

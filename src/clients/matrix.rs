@@ -16,10 +16,10 @@ use uuid::Uuid;
 use crate::{
     config::{AppConfig, MatrixConfig},
     domain::{
-        ActorId, ChannelId, ClientConversationId, ClientKind, EventId, GuildId, MessageId,
-        NewSession, ThreadId,
+        ActorId, ChannelId, ClientConversationId, ClientKind, EventId, GuildId, HistoryOptions,
+        MessageId, NewSession, SearchOptions, ThreadId,
     },
-    omp::{ApprovalRequest, OmpTransport, UploadRequest},
+    omp::{ApprovalRequest, HistoryLimits, OmpTransport, UploadRequest},
     runner::{ThreadMessenger, ThreadQueueRunner},
     store::{CreateSessionResult, EnqueueResult, Store, TurnSource},
 };
@@ -445,15 +445,22 @@ impl ThreadMessenger for MatrixMessenger {
     async fn notify(&self, thread_id: ThreadId, message: &str) {
         let _ = self.send(thread_id, message).await;
     }
-    async fn channel_history(&self, thread_id: ThreadId, days: u16) -> Result<String> {
-        self.thread_history(thread_id, thread_id, days).await
+    async fn channel_history(
+        &self,
+        thread_id: ThreadId,
+        options: HistoryOptions<'_>,
+    ) -> Result<String> {
+        self.thread_history(thread_id, thread_id, options).await
     }
     async fn thread_history(
         &self,
         _session_thread_id: ThreadId,
         target_thread_id: ThreadId,
-        _days: u16,
+        options: HistoryOptions<'_>,
     ) -> Result<String> {
+        if options.before.is_some() {
+            bail!("Matrix history does not support before-paging");
+        }
         let target = self.target(target_thread_id).await?;
         let mut url = self.http.endpoint(&[
             "_matrix",
@@ -467,7 +474,8 @@ impl ThreadMessenger for MatrixMessenger {
             .append_pair("dir", "b")
             .append_pair("limit", "100");
         let value = self.http.request(Method::GET, url, None).await?;
-        let lines = value
+        let query = options.query.map(|query| query.to_lowercase());
+        let mut lines = value
             .get("chunk")
             .and_then(Value::as_array)
             .into_iter()
@@ -487,8 +495,22 @@ impl ThreadMessenger for MatrixMessenger {
                 Some(format!("{sender}: {body}"))
             })
             .collect::<Vec<_>>();
-        Ok(lines.into_iter().rev().collect::<Vec<_>>().join("\n"))
+        if let Some(query) = query.as_deref() {
+            lines.retain(|line| line.to_lowercase().contains(query));
+        }
+        let lines = lines.into_iter().rev().collect::<Vec<_>>();
+        let lines: Vec<_> = lines.into_iter().take(options.limit as usize).collect();
+        Ok(lines.join("\n"))
     }
+    async fn search(
+        &self,
+        _session_thread_id: ThreadId,
+        _target_thread_id: Option<ThreadId>,
+        _options: SearchOptions<'_>,
+    ) -> Result<String> {
+        bail!("Matrix search is not supported")
+    }
+
     async fn thread_participants(&self, thread_id: ThreadId) -> Result<String> {
         let target = self.target(thread_id).await?;
         let url = self.http.endpoint(&[
@@ -611,7 +633,11 @@ pub async fn run(config: Arc<AppConfig>, store: Store, permits: Arc<Semaphore>) 
         config.omp.clone(),
         Duration::from_secs(config.runtime.turn_timeout_seconds),
         config.runtime.max_response_bytes,
-        config.runtime.discord_history_max_days,
+        HistoryLimits {
+            max_days: config.runtime.discord_history_max_days,
+            max_messages: u32::try_from(config.runtime.discord_history_max_messages)
+                .expect("configured Discord history message limit exceeds u32"),
+        },
     ));
     let runner = ThreadQueueRunner::new_with_permits(
         store.clone(),

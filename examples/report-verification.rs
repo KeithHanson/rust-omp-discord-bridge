@@ -13,7 +13,9 @@ use omp_client_bridge::{
         ChannelId, ConversationId, GuildId, MessageId, Session, SessionStatus, ThreadId, Turn,
         TurnStatus, UserId,
     },
-    omp::{ApprovalRequest, OmpTransport, OmpTurnError, OmpUi, TurnControl, TurnInput},
+    omp::{
+        ApprovalRequest, HistoryLimits, OmpTransport, OmpTurnError, OmpUi, TurnControl, TurnInput,
+    },
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -68,13 +70,35 @@ impl OmpUi for Ui {
         panic!("Unexpected interactive prompt in report verification: {request}");
     }
     async fn notify(&self, _: &str) {}
-    async fn channel_history(&self, _: u16) -> Result<String, String> {
+    async fn channel_history(
+        &self,
+        _: u16,
+        _: u32,
+        _: Option<MessageId>,
+        _: Option<&str>,
+    ) -> Result<String, String> {
         Err("Discord is deliberately unavailable in this local smoke test".into())
     }
-    async fn thread_history(&self, _: ThreadId, _: u16) -> Result<String, String> {
+    async fn thread_history(
+        &self,
+        _: ThreadId,
+        _: u16,
+        _: u32,
+        _: Option<MessageId>,
+        _: Option<&str>,
+    ) -> Result<String, String> {
         Err("Discord is deliberately unavailable in this local smoke test".into())
     }
     async fn thread_participants(&self) -> Result<String, String> {
+        Err("Discord is deliberately unavailable in this local smoke test".into())
+    }
+    async fn search(
+        &self,
+        _: Option<ThreadId>,
+        _: &str,
+        _: u32,
+        _: Option<MessageId>,
+    ) -> Result<String, String> {
         Err("Discord is deliberately unavailable in this local smoke test".into())
     }
     async fn upload_file(
@@ -86,11 +110,7 @@ impl OmpUi for Ui {
     async fn send_channel_message(&self, _: &str) -> Result<String, String> {
         Err("Discord is deliberately unavailable in this local smoke test".into())
     }
-    async fn send_thread_message(
-        &self,
-        _: &str,
-        _: Option<ThreadId>,
-    ) -> Result<String, String> {
+    async fn send_thread_message(&self, _: &str, _: Option<ThreadId>) -> Result<String, String> {
         Err("Discord is deliberately unavailable in this local smoke test".into())
     }
     async fn convert_message_to_thread(
@@ -128,7 +148,15 @@ async fn main() -> Result<()> {
         AppConfig::load(&Path::new(&home).join(".config/omp-client-bridge/config.toml"))?.omp;
     config.allowed_root = workspace.clone();
     config.session_dir = sessions;
-    let transport = OmpTransport::new(config, Duration::from_secs(180), 100_000, 1);
+    let transport = OmpTransport::new(
+        config,
+        Duration::from_secs(180),
+        100_000,
+        HistoryLimits {
+            max_days: 1,
+            max_messages: 5_000,
+        },
+    );
     transport.probe().await?;
     println!("PASS real OMP RPC startup and clean shutdown");
     let mut session = Session {

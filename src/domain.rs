@@ -158,6 +158,28 @@ snowflake!(ThreadId);
 snowflake!(UserId);
 snowflake!(MessageId);
 
+/// One bounded page of Discord history. `before` selects messages strictly
+/// older than that message; `query` filters to content or author names
+/// containing it (case-insensitive); `limit` caps the number of matching messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryOptions<'a> {
+    pub days: u16,
+    pub limit: u32,
+    pub before: Option<MessageId>,
+    pub query: Option<&'a str>,
+}
+
+/// One bounded page of Discord message search results. `before` selects messages
+/// strictly older than that message; `query` is the content substring Discord's
+/// search indexes (max 1024 characters); `limit` caps the number of returned
+/// matches (Discord caps search pages at 25 messages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions<'a> {
+    pub limit: u32,
+    pub before: Option<MessageId>,
+    pub query: &'a str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStatus {
     Active,

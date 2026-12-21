@@ -19,7 +19,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     activity::ActivityReporter,
-    domain::{ChannelId, ConversationId, MessageId, SessionStatus, ThreadId, Turn, TurnStatus},
+    domain::{
+        ChannelId, ConversationId, HistoryOptions, MessageId, SearchOptions, SessionStatus,
+        ThreadId, Turn, TurnStatus,
+    },
     live_config::LiveConfig,
     omp::{
         AgentTransport, ApprovalRequest, ForkedSession, OmpTurnError, OmpUi, TurnControl, TurnInput,
@@ -230,14 +233,26 @@ pub trait ThreadMessenger: Send + Sync {
     async fn confirm(&self, thread_id: ThreadId, request: ApprovalRequest) -> bool;
     async fn prompt(&self, thread_id: ThreadId, request: Value) -> Value;
     async fn notify(&self, thread_id: ThreadId, message: &str);
-    async fn channel_history(&self, thread_id: ThreadId, days: u16) -> Result<String>;
+    async fn channel_history(
+        &self,
+        thread_id: ThreadId,
+        options: HistoryOptions<'_>,
+    ) -> Result<String>;
     async fn thread_history(
         &self,
         session_thread_id: ThreadId,
         target_thread_id: ThreadId,
-        days: u16,
+        options: HistoryOptions<'_>,
     ) -> Result<String>;
     async fn thread_participants(&self, thread_id: ThreadId) -> Result<String>;
+    /// Search messages in the parent channel (or an explicit thread) with Discord's
+    /// native guild search. `target_thread_id` is `None` for the parent channel.
+    async fn search(
+        &self,
+        session_thread_id: ThreadId,
+        target_thread_id: Option<ThreadId>,
+        options: SearchOptions<'_>,
+    ) -> Result<String>;
     async fn upload_file(&self, thread_id: ThreadId, request: UploadRequest) -> Result<String>;
     /// Review a working session's topic/phase, or mark its current topic completed.
     async fn thread_status(&self, thread_id: ThreadId, status: &str) -> Result<()>;
@@ -1247,22 +1262,52 @@ impl OmpUi for RunnerUi<'_> {
         }
     }
 
-    async fn channel_history(&self, days: u16) -> Result<String, String> {
+    async fn channel_history(
+        &self,
+        days: u16,
+        limit: u32,
+        before: Option<MessageId>,
+        query: Option<&str>,
+    ) -> Result<String, String> {
         if self.silent {
             return Err("silent session has no thread access".to_owned());
         }
         self.messenger
-            .channel_history(self.thread_id, days)
+            .channel_history(
+                self.thread_id,
+                HistoryOptions {
+                    days,
+                    limit,
+                    before,
+                    query,
+                },
+            )
             .await
             .map_err(|error| error.to_string())
     }
 
-    async fn thread_history(&self, thread_id: ThreadId, days: u16) -> Result<String, String> {
+    async fn thread_history(
+        &self,
+        thread_id: ThreadId,
+        days: u16,
+        limit: u32,
+        before: Option<MessageId>,
+        query: Option<&str>,
+    ) -> Result<String, String> {
         if self.silent {
             return Err("silent session has no thread access".to_owned());
         }
         self.messenger
-            .thread_history(self.thread_id, thread_id, days)
+            .thread_history(
+                self.thread_id,
+                thread_id,
+                HistoryOptions {
+                    days,
+                    limit,
+                    before,
+                    query,
+                },
+            )
             .await
             .map_err(|error| format!("{error:#}"))
     }
@@ -1273,6 +1318,30 @@ impl OmpUi for RunnerUi<'_> {
         }
         self.messenger
             .thread_participants(self.thread_id)
+            .await
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    async fn search(
+        &self,
+        target_thread_id: Option<ThreadId>,
+        query: &str,
+        limit: u32,
+        before: Option<MessageId>,
+    ) -> Result<String, String> {
+        if self.silent {
+            return Err("silent session has no thread access".to_owned());
+        }
+        self.messenger
+            .search(
+                self.thread_id,
+                target_thread_id,
+                SearchOptions {
+                    limit,
+                    before,
+                    query,
+                },
+            )
             .await
             .map_err(|error| format!("{error:#}"))
     }
@@ -1871,7 +1940,11 @@ mod tests {
 
         async fn notify(&self, _thread_id: ThreadId, _message: &str) {}
 
-        async fn channel_history(&self, _thread_id: ThreadId, _days: u16) -> Result<String> {
+        async fn channel_history(
+            &self,
+            _thread_id: ThreadId,
+            _options: HistoryOptions<'_>,
+        ) -> Result<String> {
             Ok("[]".to_owned())
         }
 
@@ -1879,7 +1952,7 @@ mod tests {
             &self,
             _session_thread_id: ThreadId,
             _target_thread_id: ThreadId,
-            _days: u16,
+            _options: HistoryOptions<'_>,
         ) -> Result<String> {
             panic!("unexpected thread history request")
         }
@@ -1888,6 +1961,14 @@ mod tests {
             Ok("[]".to_owned())
         }
 
+        async fn search(
+            &self,
+            _session_thread_id: ThreadId,
+            _target_thread_id: Option<ThreadId>,
+            _options: SearchOptions<'_>,
+        ) -> Result<String> {
+            Ok("[]".to_owned())
+        }
         async fn upload_file(
             &self,
             _thread_id: ThreadId,

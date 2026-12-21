@@ -57,34 +57,50 @@ The `form` path is verified by deterministic unit tests (parser, validation, dat
 The bridge does not pass `--approval-mode` or `--auto-approve`. OMP's project configuration in the session working directory governs `tools.approvalMode`; when the project does not set it, OMP's normal configuration layering and default apply. Read-only calls and approved actions retain their normal OMP capabilities.
 
 Before the first prompt in each process, the bridge registers `discord_channel_history`,
-`discord_thread_history`, `discord_thread_participants`, and `discord_upload_file` with `set_host_tools`, and requires OMP to acknowledge all four.
+`discord_thread_history`, `discord_thread_participants`, `discord_upload_file`, and
+`discord_search` with `set_host_tools`, and requires OMP to acknowledge all five.
 Only `--silent` sessions additionally register the post-to-channel toolset:
 `discord_send_message_channel`, `discord_send_message_thread`, and `discord_convert_message_to_thread`, which post to the parent channel or an explicit bot-created thread (an upload's `target`/`thread_id` arguments are likewise silent-session-only).
 Normal sessions coordinate the output through the bridge itself and receive no channel-target posting tools.
 The `text` of the two send tools is rendered with the same Markdown-table renderer as assistant replies before anything is posted: prose becomes text messages, tables become mention-suppressed PNG attachments, hyperlinks become clickable text URLs, and unrenderable tables fail the tool instead of posting raw Markdown.
 Both history tools require integer `days` from 1 through
-`runtime.discord_history_max_days`. The channel tool reads the managed session's
-authorized parent channel. The thread tool additionally requires `thread_id` as
-a nonzero decimal u64 string (never a JSON number), for example
-`{"thread_id":"123456789012345678","days":7}`; unknown arguments are rejected.
-Discord channel metadata must identify a thread in the current session's guild
-and the same authorized parent channel. A target bridge session is not required.
-Non-thread channels, other guilds or parents, and inaccessible targets fail.
+`runtime.discord_history_max_days` and accept optional `limit` (1 through
+`runtime.discord_history_max_messages`, default 100), `before` (a message
+snowflake string), and `query` (a non-empty string). The channel tool reads
+the managed session's authorized parent channel. The thread tool additionally
+requires `thread_id` as a nonzero decimal u64 string (never a JSON number),
+for example `{"thread_id":"123456789012345678","days":7}`; unknown arguments are
+rejected. Discord channel metadata must identify a thread in the current
+session's guild in the session's parent channel. A target bridge session is
+not required. Non-thread channels, other guilds or parents, and inaccessible
+targets fail.
 The bridge—not the OMP process—uses the Discord token to page backward through
-the selected channel or thread, stopping at the requested cutoff. Results are
-chronological JSON containing message text, author data, embeds, and attachment metadata.
+the selected channel or thread, stopping at the requested cutoff. `query`
+filters to messages whose content or author name contains the string
+(case-insensitive), and `limit` caps the matching messages returned. `before`
+selects messages strictly older than that message (the `next_before` cursor
+echoed by a page). Results are chronological JSON (oldest first) containing
+message text, author data, embeds, attachment metadata, and paging metadata:
+`requested_limit`, `requested_before`, `requested_query`, `page_has_more`,
+and `next_before` (the oldest message ID in the page, or null). To read the
+whole window, page with `before` until `page_has_more` is false.
+
+The `discord_search` tool accepts `query` (required, a non-empty string up to 1024 characters), optional `thread_id` (a nonzero decimal u64 string, never a JSON number), optional `limit` (default 25, max 25 — Discord's page cap), and optional `before` (a message snowflake string). It searches this session's authorized parent channel, or the explicit thread's channel, using Discord's native guild search; an explicit thread target must be a thread in the session's guild in the session's parent channel and does not need its own bridge session. The result is chronological JSON (oldest first) containing message text, author data, embeds, attachment metadata, `total_results` (may be inaccurate — Discord can return fewer matches than requested), `returned_count`, `requested_limit`, `requested_before`, and `next_before` (the oldest message ID in the page, or null). Pass `before` = `next_before` to page strictly older; an empty page means the scope is exhausted. `discord_search` does not bound days and does not return non-matching messages — use the history tools for that. If the guild's search index is not ready, the tool fails explicitly with the retry time; no partial results are returned.
 
 The participants tool accepts no arguments and lists the current managed
 thread's members with their display names, usernames, bot flags, IDs, and
 explicit mentions. Membership is not online presence, access authorization, or
 proof of having read the thread. Thread history's explicit ID does not grant arbitrary channel access.
 
-History enforces the configured maximum days, message count, encoded bytes,
-and request timeout. Participant lookup shares `discord_history_timeout_seconds`,
-`discord_history_max_bytes`, and the `discord_history_max_messages` count cap.
-Crossing a limit returns a tool error rather than a partial result. Discord
-content and identity labels remain untrusted data. OMP receives neither the
-Discord token nor a general Discord API capability.
+History enforces the configured maximum days, encoded bytes, and request
+timeout, and validates `limit` against the configured message cap. Participant
+lookup shares `discord_history_timeout_seconds`, `discord_history_max_bytes`,
+and the `discord_history_max_messages` count cap. Exceeding a byte or time
+limit returns a tool error rather than a partial result; paging means a call
+returns the newest `limit` matching messages (with `page_has_more`/`next_before`
+so the caller can continue), so a large window is never fetched in one call.
+Discord content and identity labels remain untrusted data. OMP receives neither
+the Discord token nor a general Discord API capability.
 
 The upload tool accepts `path` and an optional `caption`. It sends one local regular
 file to the current session thread, with mentions disabled, and returns a JSON

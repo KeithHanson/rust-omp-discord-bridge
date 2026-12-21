@@ -243,16 +243,34 @@ mod tests {
             unreachable!()
         }
 
-        async fn channel_history(&self, _: ThreadId, _: u16) -> Result<String> {
+        async fn channel_history(
+            &self,
+            _: ThreadId,
+            _: crate::domain::HistoryOptions<'_>,
+        ) -> Result<String> {
             unreachable!()
         }
 
-        async fn thread_history(&self, _: ThreadId, _: ThreadId, _: u16) -> Result<String> {
+        async fn thread_history(
+            &self,
+            _: ThreadId,
+            _: ThreadId,
+            _: crate::domain::HistoryOptions<'_>,
+        ) -> Result<String> {
             unreachable!("activity must not request thread history")
         }
 
         async fn thread_participants(&self, _: ThreadId) -> Result<String> {
             unreachable!()
+        }
+
+        async fn search(
+            &self,
+            _: ThreadId,
+            _: Option<ThreadId>,
+            _: crate::domain::SearchOptions<'_>,
+        ) -> Result<String> {
+            unreachable!("activity must not request search")
         }
 
         async fn upload_file(&self, _: ThreadId, _: crate::omp::UploadRequest) -> Result<String> {
